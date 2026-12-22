@@ -17,6 +17,7 @@ import rasters
 from rasters import Raster, RasterGeometry, RasterGrid
 from modland import generate_modland_grid, parsehv
 
+from ._v1_7_0_hardening import open_validated_raster
 from .constants import WORKING_DIRECTORY
 
 
@@ -228,19 +229,10 @@ class VIIRSGranule:
         image = None
 
         if product_filename is not None and exists(product_filename):
-            try:
-                if log_name is None:
-                    log_name = product_name
-                logger.info(f"loading {self.PRODUCT_SHORT_NAME} {log_name}: {cl.file(product_filename)}")
-                image = Raster.open(product_filename)
-            except Exception as e:
-                logger.exception(e)
-                logger.warning(f"removing corrupted file: {product_filename}")
-                try:
-                    remove(product_filename)
-                except OSError:
-                    pass
-                image = None
+            if log_name is None:
+                log_name = product_name
+            logger.info(f"loading {self.PRODUCT_SHORT_NAME} {log_name}: {cl.file(product_filename)}")
+            image = open_validated_raster(product_filename, open_fn=Raster.open)
 
         if image is None:
             image = self.dataset(
@@ -484,10 +476,12 @@ class VIIRSGranule:
         if product_filename is None:
             product_filename = self.product_filename("NDVI")
 
+        ndvi = None
         if product_filename is not None and exists(product_filename):
             logger.info(f"loading {self.PRODUCT_SHORT_NAME} NDVI: {cl.file(product_filename)}")
-            ndvi = Raster.open(product_filename)
-        else:
+            ndvi = open_validated_raster(product_filename, open_fn=Raster.open)
+
+        if ndvi is None:
             red = self.get_red(cloud_mask, apply_cloud_mask, geometry, save_data, save_preview)
             nir = self.get_NIR(cloud_mask, apply_cloud_mask, geometry, save_data, save_preview)
             denominator = nir + red
@@ -521,10 +515,12 @@ class VIIRSGranule:
         if product_filename is None:
             product_filename = self.product_filename("albedo")
 
+        albedo = None
         if product_filename is not None and exists(product_filename):
             logger.info(f"loading {self.PRODUCT_SHORT_NAME} albedo: {cl.file(product_filename)}")
-            albedo = Raster.open(product_filename)
-        else:
+            albedo = open_validated_raster(product_filename, open_fn=Raster.open)
+
+        if albedo is None:
             b1 = self.get_M_band(1, cloud_mask, apply_cloud_mask, geometry, save_data, save_preview)
             b2 = self.get_M_band(2, cloud_mask, apply_cloud_mask, geometry, save_data, save_preview)
             b3 = self.get_M_band(3, cloud_mask, apply_cloud_mask, geometry, save_data, save_preview)
@@ -553,6 +549,9 @@ class VIIRSGranule:
             logger.info(f"writing {self.PRODUCT_SHORT_NAME} albedo: {cl.file(product_filename)}")
             _atomic_write_geotiff(albedo, product_filename)
 
+            if save_preview:
+                albedo.percentilecut.to_geojpeg(product_filename.replace(".tif", ".jpeg"))
+
         if geometry is not None:
             logger.info(f"projecting {self.PRODUCT_SHORT_NAME} albedo from {cl.val(albedo.geometry.cell_size)} to {cl.val(geometry.cell_size)}")
             albedo = albedo.to_geometry(geometry)
@@ -561,3 +560,6 @@ class VIIRSGranule:
         return albedo
 
     albedo = property(get_albedo)
+
+
+__all__ = ["VIIRSGranule", "NDVI_COLORMAP", "ALBEDO_COLORMAP", "open_validated_raster"]

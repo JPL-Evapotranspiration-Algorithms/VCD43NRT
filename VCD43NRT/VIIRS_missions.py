@@ -3,6 +3,8 @@ import re
 from dataclasses import dataclass
 from typing import Dict, Optional, Sequence, Tuple
 
+from ._v1_7_0_hardening import resolve_vj209ga_concept_id
+
 
 @dataclass(frozen=True)
 class VIIRSMissionConfig:
@@ -15,9 +17,11 @@ class VIIRSMissionConfig:
 
     @property
     def concept_id(self) -> Optional[str]:
+        if self.key == "JPSS2" and self.concept_id_env == "VCD43NRT_VJ209GA_CONCEPT_ID":
+            return resolve_vj209ga_concept_id(self.default_concept_id)
         override = os.environ.get(self.concept_id_env)
         if override:
-            return override
+            return override.strip()
         return self.default_concept_id
 
 

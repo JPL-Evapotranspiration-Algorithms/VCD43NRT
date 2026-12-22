@@ -15,10 +15,12 @@ from dateutil import parser
 from filelock import FileLock
 from rasters import Point, Polygon, RasterGeometry
 
+from ._v1_7_0_hardening import CMR_SLOT_STALE_SECONDS, cmr_concurrency_slot
 from .constants import (
     CMR_BACKOFF_SECONDS,
     CMR_CACHE_TTL_SECONDS,
     CMR_RETRIES,
+    CONCURRENCY_QUOTA_ENV,
     DEFAULT_CLIENT_ID,
     WORKING_DIRECTORY,
 )
@@ -31,6 +33,19 @@ except ImportError:  # pragma: no cover - legacy direct-import fallback
 
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_concurrency_quota(concurrency_quota: Optional[int]) -> Optional[int]:
+    if concurrency_quota is not None:
+        return int(concurrency_quota)
+    raw = os.environ.get(CONCURRENCY_QUOTA_ENV)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        logger.warning("Ignoring invalid %s=%r", CONCURRENCY_QUOTA_ENV, raw)
+        return None
 
 
 def earliest_datetime(date_in: Union[date, str]) -> datetime:
@@ -181,6 +196,7 @@ def VIIRS_CMR_query(
     cache_dir: Optional[Union[str, Path]] = None,
     cache_ttl_seconds: float = CMR_CACHE_TTL_SECONDS,
     lock_timeout: float = 300.0,
+    concurrency_quota: Optional[int] = None,
 ) -> List[Any]:
     mission_key = normalize_mission(mission)
     mission_config = VIIRS_MISSIONS[mission_key]
@@ -228,29 +244,32 @@ def VIIRS_CMR_query(
     cmr_dir = _cmr_cache_dir(cache_dir)
     cache_path = cmr_dir / f"{cache_key}.json"
     lock_path = cmr_dir / f"{cache_key}.lock"
+    quota = _resolve_concurrency_quota(concurrency_quota)
+    slots_dir = cmr_dir / ".slots"
 
     granules: Optional[List[Any]] = None
-    if cache_ttl_seconds > 0.0:
-        cmr_dir.mkdir(parents=True, exist_ok=True)
-        with FileLock(str(lock_path), timeout=lock_timeout):
-            granules = _read_cached_granules(cache_path, cache_ttl_seconds)
-            if granules is not None:
-                logger.info(f"CMR cache hit for {mission_config.display_name} ({cache_path.name})")
-            else:
-                granules = _fetch_granules_with_retry(
-                    query=query,
-                    mission_display_name=mission_config.display_name,
-                    retries=retries,
-                    backoff_seconds=backoff_seconds,
-                )
-                _write_cached_granules(cache_path, granules)
-    else:
-        granules = _fetch_granules_with_retry(
-            query=query,
-            mission_display_name=mission_config.display_name,
-            retries=retries,
-            backoff_seconds=backoff_seconds,
-        )
+    with cmr_concurrency_slot(slots_dir=slots_dir, quota=quota, stale_seconds=CMR_SLOT_STALE_SECONDS):
+        if cache_ttl_seconds > 0.0:
+            cmr_dir.mkdir(parents=True, exist_ok=True)
+            with FileLock(str(lock_path), timeout=lock_timeout):
+                granules = _read_cached_granules(cache_path, cache_ttl_seconds)
+                if granules is not None:
+                    logger.info(f"CMR cache hit for {mission_config.display_name} ({cache_path.name})")
+                else:
+                    granules = _fetch_granules_with_retry(
+                        query=query,
+                        mission_display_name=mission_config.display_name,
+                        retries=retries,
+                        backoff_seconds=backoff_seconds,
+                    )
+                    _write_cached_granules(cache_path, granules)
+        else:
+            granules = _fetch_granules_with_retry(
+                query=query,
+                mission_display_name=mission_config.display_name,
+                retries=retries,
+                backoff_seconds=backoff_seconds,
+            )
 
     granules = sorted(granules, key=_granule_sort_key)
 
