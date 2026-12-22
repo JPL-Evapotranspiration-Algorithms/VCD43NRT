@@ -38,7 +38,23 @@ Status across the original `v1.7.0` focus areas:
 
 ---
 
-## 3. Milestone Status & Remaining Handoff Items
+## 3. Generic-by-Default & ECOSTRESS 100+ Concurrency Strategy
+
+To remain a safe, mission-agnostic utility out of the box while scaling cleanly to ECOSTRESS 100+ worker fleets, `VCD43NRT` should layer **opt-in fleet/query gating** on top of its existing **per-granule** and **per-query** protections rather than hardcoding ECOSTRESS limits into defaults:
+
+* **Safe generic defaults:** Retain `DEFAULT_CONCURRENCY_QUOTA = 30` (when opting into a cross-process quota model aligned with `harmonized-landsat-sentinel`), `DEFAULT_DOWNLOAD_THREADS = 2`, `CMR_CACHE_TTL_SECONDS = 600.0`, and `DEFAULT_CLIENT_ID = "JPL-VCD43NRT"` so standalone users avoid `429` bursts and do not assume a shared cluster filesystem.
+* **Explicit ECOSTRESS scaling knobs:** Expose `concurrency_quota` (env-backed, e.g., `VCD43NRT_CONCURRENCY_QUOTA` with fleet-budget awareness), `enable_cross_process_gate`, `cache_ttl_seconds`, and `download_threads` through `VCD43NRT` -> `VIIRS` -> `VIIRS_CMR_query` so operators can raise limits to 100+ only when CMR/LP DAAC allowances and storage mounts support it.
+* **Two-tier locking (no lock-order inversions):** Keep `FileLock` on `.cmr_cache/<sha256>.lock` for query deduplication and `SoftFileLock` on `<granule>.h5.lock` for download deduplication, placing any cross-process CMR slot gate outside inner granule locks.
+* **Layered operating profiles:**
+  * **CMR query gating:** Generic batched 17-day window + per-key `.cmr_cache/` lock; ECOSTRESS 100+ adds a shared `.cmr_slots/` lease pool with stale-lease TTL and jittered backoff (mitigating query fan-out and `429` throttling).
+  * **Granule downloads:** Generic `download_threads=2` + per-`.h5` `SoftFileLock` + HDF5 validation/quarantine; ECOSTRESS 100+ keeps per-worker threads capped (1–2) and bounds `ExitStack` lock lifetimes (mitigating duplicate fetches, corrupt cache hits, and FD/lock exhaustion).
+  * **Staging & promotion:** Per-run temp staging + `_atomic_write_geotiff` + `SoftFileLock` on final granule directories; ECOSTRESS 100+ stages on local NVMe/scratch before `os.replace` to shared storage (mitigating half-written GeoTIFFs and races).
+  * **Auxiliary & mosaics:** `client_id` forwarded to `GEOS5FP`; ECOSTRESS 100+ pairs shared `GEOS5FP` caches with non-empty/integrity checks on `NDVI`/`albedo` fast paths (mitigating redundant AOT pulls and corrupt mosaic reuse).
+* **Fleet co-budgeting:** In `ECOv003-L2T-STARS` and `ecostress-level-2-3-4`, partition the aggregate CMR/Earthdata budget across `harmonized-landsat-sentinel` (`HLS_CONCURRENCY_QUOTA`), `VCD43NRT`, and `GEOS5FP` rather than setting 100+ independently in every package, then gate the `11x` -> `14–16x` ramp on `429` rates, `equal_nan=True` array checks, and `BuildID == "0700"`.
+
+---
+
+## 4. Milestone Status & Remaining Handoff Items
 
 ### Milestone 1: CMR Batching, Caching & Attribution (Complete)
 
@@ -62,14 +78,14 @@ Status across the original `v1.7.0` focus areas:
 * **Task 4.3 (Wave 1 -> Wave 3 Coordination):**
   * Commit and push `README.md` and this development plan update, then tag/release `VCD43NRT v1.7.0`.
   * Complete post-`VCD43NRT` `harmonized-landsat-sentinel v2.6.0` `HLS2Connection.search()` wiring.
-  * Pin updated packages in `ECOv003-L2T-STARS`, `JET3`, and `ECOv003-L3T-L4T-JET` with `HLS_CONCURRENCY_QUOTA` propagation.
+  * Pin updated packages in `ECOv003-L2T-STARS`, `JET3`, and `ECOv003-L3T-L4T-JET` with `HLS_CONCURRENCY_QUOTA` propagation and co-budgeted `VCD43NRT` quota controls.
   * Build the `linux/amd64` `ecostress-level-2-3-4` I&T container and verify `np.array_equal(..., equal_nan=True)` and `BuildID == "0700"` parity before ramping beyond `11x`.
 
 ---
 
-## 4. Verification Checklist
+## 5. Verification Checklist
 
 * **Native Rust Unit Tests:** `cargo test --locked --manifest-path rust/Cargo.toml` — **5 passed**
 * **Local `VCD43NRT` Suite:** `make install` + `make test` — **66 passed** (Python 3.14.11)
 * **Git Sync:** `performance_improvements` at `f19eb8c` pushed to `origin`
-* **Remaining:** Commit `README.md` and development plan updates, tag `v1.7.0`, and run pilot I&T parity checks
+* **Remaining:** Commit `README.md` and development plan updates, tag `v1.7.0`, and run pilot I&T parity checks[cite: 8]
