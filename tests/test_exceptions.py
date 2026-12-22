@@ -56,15 +56,33 @@ def test_brdf_parameters_wraps_singular_solver_error(tmp_path, monkeypatch):
 
     target_date = date(2024, 10, 30)
     tile = "h08v05"
-    shape = (2, 2)
+    geom = proc_mod.generate_modland_grid(*proc_mod.parsehv(tile), 1200)
+    shape = geom.shape
 
-    class FakeGeometry:
-        def __init__(self, shape):
-            self.shape = shape
+    class FakeArray(np.ndarray):
+        def __new__(cls, fill_value, geometry):
+            obj = np.full(shape, fill_value, dtype=np.float32).view(cls)
+            obj.geometry = geometry
+            return obj
 
     class FakeGranule:
         def geometry(self, band):
-            return FakeGeometry(shape)
+            return geom
+
+        def band(self, band):
+            return FakeArray(0.2, geom)
+
+        def solar_zenith(self, band):
+            return FakeArray(30.0, geom)
+
+        def sensor_zenith(self, band):
+            return FakeArray(10.0, geom)
+
+        def solar_azimuth(self, band):
+            return FakeArray(120.0, geom)
+
+        def sensor_azimuth(self, band):
+            return FakeArray(60.0, geom)
 
     def fake_vnp09ga(d, t):
         if d != target_date:
@@ -72,13 +90,19 @@ def test_brdf_parameters_wraps_singular_solver_error(tmp_path, monkeypatch):
         return FakeGranule()
 
     monkeypatch.setattr(processor, "VNP09GA", fake_vnp09ga)
+    monkeypatch.setattr(
+        proc_mod,
+        "_atomic_write_geotiff",
+        lambda image, filename, use_cog=False: None,
+    )
+    monkeypatch.setattr(proc_mod, "generate_modland_grid", lambda h, v, cells: geom)
 
     for var in ["M1", "M_solar_zenith", "M_sensor_zenith", "M_relative_azimuth", "M_solar_zenith_noon"]:
         d = tmp_path / "VCD43NRT_staging" / tile / var
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{target_date:%Y-%m-%d}_{var}.tif").touch()
 
-    monkeypatch.setattr(proc_mod, "_read_brdf_stack", lambda *args, **kwargs: np.zeros((4, 1), dtype=np.float64))
+    monkeypatch.setattr(proc_mod, "_read_brdf_stack", lambda *args, **kwargs: np.zeros((4, shape[0] * shape[1]), dtype=np.float64))
     monkeypatch.setattr(proc_mod.Raster, "open", staticmethod(lambda filename: np.zeros(shape, dtype=np.float64)))
     monkeypatch.setattr(
         proc_mod,

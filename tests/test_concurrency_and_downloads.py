@@ -1,12 +1,13 @@
 import importlib
 import threading
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import h5py
 import numpy as np
+import pandas as pd
 import pytest
 
 from VCD43NRT.BRDF import bidirectional_reflectance
@@ -285,6 +286,7 @@ def test_bidirectional_reflectance_handles_all_nan_inputs():
     assert out.shape == (1, 2)
     assert np.isfinite(out).all()
 
+
 def test_vcd43nrt_forwards_client_id_and_geos5fp(tmp_path, monkeypatch):
     captured = {}
 
@@ -318,3 +320,120 @@ def test_vcd43nrt_forwards_client_id_and_geos5fp(tmp_path, monkeypatch):
 
     sentinel = object()
     assert proc_mod._init_geos5fp(sentinel, "JPL-VCD43NRT-TEST") is sentinel
+
+
+def test_brdf_parameters_batches_17_day_window_search_and_download(tmp_path, monkeypatch):
+    target_date = date(2024, 10, 30)
+    window_dates = [target_date - timedelta(days=i) for i in range(16, -1, -1)]
+    tile = "h08v05"
+    shape = (2, 2)
+
+    search_calls = []
+    download_calls = []
+
+    class FakeGranuleObj:
+        def __init__(self, filename, products_directory=None):
+            self.filename = filename
+
+        def geometry(self, band):
+            return SimpleNamespace(shape=shape)
+
+        def band(self, band):
+            return np.full(shape, 0.2, dtype=np.float32)
+
+        def solar_zenith(self, band):
+            return np.full(shape, 30.0, dtype=np.float32)
+
+        def sensor_zenith(self, band):
+            return np.full(shape, 10.0, dtype=np.float32)
+
+        def solar_azimuth(self, band):
+            return np.full(shape, 120.0, dtype=np.float32)
+
+        def sensor_azimuth(self, band):
+            return np.full(shape, 60.0, dtype=np.float32)
+
+    class FakeVIIRS:
+        PRODUCT_SHORT_NAME = "VNP09GA"
+        GRANULE_CLASS = FakeGranuleObj
+        mission = "SNPP"
+        mission_priority = ("SNPP",)
+        fallback_mode = False
+
+        def __init__(self, **kwargs):
+            self.products_directory = str(tmp_path / "products")
+            self._granules = pd.DataFrame(columns=["date_UTC", "tile", "mission", "granule"])
+
+        def _search_with_fallback(self, start_date, end_date, geometry=None, tile=None):
+            search_calls.append((start_date, end_date, tile))
+            return [
+                {"id": f"VNP09GA.A{d:%Y%j}.{tile}.002.h5", "date_UTC": d}
+                for d in window_dates
+            ]
+
+        def add_granules(self, granules):
+            self._granules = pd.DataFrame(
+                [
+                    {"date_UTC": g["date_UTC"], "tile": tile, "mission": "SNPP", "granule": g}
+                    for g in granules
+                ]
+            )
+
+        def download_granules(self, granules):
+            download_calls.append(list(granules))
+            return [f"/tmp/VNP09GA.A{g['date_UTC']:%Y%j}.{tile}.002.h5" for g in granules]
+
+        def granule(self, date_UTC, tile):
+            raise AssertionError("per-day granule() fallback should not be called when batched")
+
+    class FakeRaster(np.ndarray):
+        def __new__(cls, arr, geometry=None):
+            obj = np.asarray(arr, dtype=np.float32).view(cls)
+            obj.geometry = geometry
+            return obj
+
+        def __array_wrap__(self, out_arr, context=None, return_scalar=None):
+            if return_scalar:
+                return out_arr.item()
+            wrapped = np.asarray(out_arr).view(type(self))
+            wrapped.geometry = getattr(self, "geometry", None)
+            return wrapped
+
+        @staticmethod
+        def open(filename):
+            return SimpleNamespace(
+                shape=shape,
+                __array__=lambda self, dtype=None: np.full(shape, 30.0, dtype=np.float64),
+            )
+
+    monkeypatch.setattr(proc_mod, "VNP09GA", FakeVIIRS)
+    monkeypatch.setattr(
+        proc_mod,
+        "generate_modland_grid",
+        lambda h, v, cells: SimpleNamespace(
+            shape=shape,
+            lat=np.full(shape, 35.0, dtype=np.float64),
+        ),
+    )
+    monkeypatch.setattr(
+        proc_mod,
+        "_atomic_write_geotiff",
+        lambda img, path, use_cog=False: Path(path).parent.mkdir(parents=True, exist_ok=True) or Path(path).touch(),
+    )
+    monkeypatch.setattr(
+        proc_mod,
+        "_read_brdf_stack",
+        lambda directory, dates, variable, shp: np.full((4, len(dates)), 0.25, dtype=np.float64),
+    )
+    monkeypatch.setattr(proc_mod, "nrt_brdf_all", lambda *args, **kwargs: np.full((4, 9), 0.25, dtype=np.float64))
+    monkeypatch.setattr(proc_mod, "Raster", FakeRaster)
+    monkeypatch.setattr(proc_mod.rasters, "where", lambda cond, a, b: FakeRaster(np.where(cond, a, b), geometry=getattr(b, "geometry", None)))
+
+    processor = proc_mod.VCD43NRT(working_directory=str(tmp_path), GEOS5FP_connection=object())
+    result = processor.BRDF_parameters(date_UTC=target_date, tile=tile, band="M1")
+
+    assert result is not None
+    assert len(search_calls) == 1
+    assert search_calls[0] == (target_date - timedelta(days=16), target_date, tile)
+    assert len(download_calls) == 1
+    assert len(download_calls[0]) == 17

@@ -490,63 +490,135 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
             raise ValueError(f"invalid band: {band}")
 
         grid = generate_modland_grid(h, v, tile_width_cells)
+        shape = grid.shape
+        window_dates = [start_date + timedelta(days=i) for i in range((end_date - start_date).days + 1)]
 
-        granule = self.VNP09GA(date_UTC, tile)
-        geometry = granule.geometry(band)
-        shape = geometry.shape
+        # Batch the 17-day CMR search and register granules before staging/downloading.
+        search_with_fallback = getattr(self.vnp09ga, "_search_with_fallback", None)
+        add_granules = getattr(self.vnp09ga, "add_granules", None)
+        if callable(search_with_fallback):
+            window_granules = search_with_fallback(
+                start_date=start_date,
+                end_date=end_date,
+                tile=tile,
+            )
+            if callable(add_granules):
+                add_granules(window_granules)
+
+        granules_table = getattr(self.vnp09ga, "_granules", None)
+        granule_by_date = {}
+        if granules_table is not None and hasattr(granules_table, "iterrows"):
+            for _, row in granules_table.iterrows():
+                if row.get("tile") == tile and row.get("date_UTC") in window_dates:
+                    granule_by_date[row["date_UTC"]] = row["granule"]
+
+        # Download missing/invalid staged dates in one consolidated batch.
+        missing_dates = []
+        granules_to_download = []
+        seen_granule_ids = set()
+        for processing_date in window_dates:
+            staged_files = [
+                self.generate_staging_filename(tile, processing_date, band),
+                self.generate_staging_filename(tile, processing_date, f"{band_type}_solar_zenith"),
+                self.generate_staging_filename(tile, processing_date, f"{band_type}_sensor_zenith"),
+                self.generate_staging_filename(tile, processing_date, f"{band_type}_relative_azimuth"),
+            ]
+            if all(_is_valid_staged_raster(path, expected_shape=shape) for path in staged_files):
+                continue
+
+            missing_dates.append(processing_date)
+            record = granule_by_date.get(processing_date)
+            if record is not None:
+                marker = id(record)
+                if marker not in seen_granule_ids:
+                    seen_granule_ids.add(marker)
+                    granules_to_download.append(record)
+
+        downloaded_paths = {}
+        download_granules = getattr(self.vnp09ga, "download_granules", None)
+        if granules_to_download and callable(download_granules):
+            for path in download_granules(granules_to_download):
+                filename = basename(str(path))
+                parts = filename.split(".")
+                if len(parts) > 1 and parts[1].startswith("A") and len(parts[1]) == 8:
+                    try:
+                        doy_date = datetime.strptime(parts[1][1:], "%Y%j").date()
+                        downloaded_paths[doy_date] = str(path)
+                    except ValueError:
+                        pass
+
+        granule_class = getattr(self.vnp09ga, "GRANULE_CLASS", None)
+        products_directory = getattr(self.vnp09ga, "products_directory", None)
+        geometry = grid
         observation_dates = []
 
-        for processing_date in [start_date + timedelta(days=i) for i in range((end_date - start_date).days + 1)]:
+        for processing_date in window_dates:
             logger.info(f"retrieving {self.vnp09ga.PRODUCT_SHORT_NAME} for VCD43NRT at {cl.place(tile)} on {cl.time(date_UTC)}")
 
+            reflectance_filename = self.generate_staging_filename(tile, processing_date, band)
+            solar_zenith_filename = self.generate_staging_filename(tile, processing_date, f"{band_type}_solar_zenith")
+            sensor_zenith_filename = self.generate_staging_filename(tile, processing_date, f"{band_type}_sensor_zenith")
+            relative_azimuth_filename = self.generate_staging_filename(tile, processing_date, f"{band_type}_relative_azimuth")
+
+            needs_reflectance = not _is_valid_staged_raster(reflectance_filename, expected_shape=shape)
+            needs_solar_zenith = not _is_valid_staged_raster(solar_zenith_filename, expected_shape=shape)
+            needs_sensor_zenith = not _is_valid_staged_raster(sensor_zenith_filename, expected_shape=shape)
+            needs_relative_azimuth = not _is_valid_staged_raster(relative_azimuth_filename, expected_shape=shape)
+
+            if not (needs_reflectance or needs_solar_zenith or needs_sensor_zenith or needs_relative_azimuth):
+                observation_dates.append(processing_date)
+                continue
+
             try:
-                granule = self.VNP09GA(processing_date, tile)
-
-                # Stage reflectance data
-                reflectance_filename = self.generate_staging_filename(tile, processing_date, band)
-
-                if _is_valid_staged_raster(reflectance_filename, expected_shape=shape):
-                    logger.info(f"previously generated {band} reflectance on {processing_date}: {reflectance_filename}")
+                if processing_date in downloaded_paths and callable(granule_class):
+                    granule = granule_class(
+                        filename=downloaded_paths[processing_date],
+                        products_directory=products_directory,
+                    )
                 else:
+                    granule = self.VNP09GA(processing_date, tile)
+
+                if processing_date == date_UTC:
+                    geometry = granule.geometry(band)
+
+                if needs_reflectance:
                     logger.info(f"generating {band} reflectance on {processing_date}")
                     reflectance_raster = granule.band(band)
                     logger.info(f"writing {band} reflectance on {processing_date}: {reflectance_filename}")
                     _atomic_write_geotiff(reflectance_raster, reflectance_filename)
-
-                # Stage solar zenith angle data
-                solar_zenith_filename = self.generate_staging_filename(tile, processing_date, f"{band_type}_solar_zenith")
-
-                if _is_valid_staged_raster(solar_zenith_filename, expected_shape=shape):
-                    logger.info(f"previously generated solar zenith on {processing_date}: {solar_zenith_filename}")
                 else:
+                    logger.info(f"previously generated {band} reflectance on {processing_date}: {reflectance_filename}")
+
+                if needs_solar_zenith:
                     logger.info(f"generating solar zenith on {processing_date}")
                     solar_zenith_raster = granule.solar_zenith(band)
                     logger.info(f"writing solar zenith on {processing_date}: {solar_zenith_filename}")
                     _atomic_write_geotiff(solar_zenith_raster, solar_zenith_filename)
-
-                # Stage sensor (view) zenith angle data
-                sensor_zenith_filename = self.generate_staging_filename(tile, processing_date, f"{band_type}_sensor_zenith")
-
-                if _is_valid_staged_raster(sensor_zenith_filename, expected_shape=shape):
-                    logger.info(f"previously generated sensor zenith on {processing_date}: {sensor_zenith_filename}")
                 else:
+                    logger.info(f"previously generated solar zenith on {processing_date}: {solar_zenith_filename}")
+
+                if needs_sensor_zenith:
                     logger.info(f"generating sensor zenith on {processing_date}")
                     sensor_zenith_raster = granule.sensor_zenith(band)
                     logger.info(f"writing sensor zenith on {processing_date}: {sensor_zenith_filename}")
                     _atomic_write_geotiff(sensor_zenith_raster, sensor_zenith_filename)
-
-                # Stage relative azimuth angle (difference between solar and view azimuth)
-                relative_azimuth_filename = self.generate_staging_filename(tile, processing_date, f"{band_type}_relative_azimuth")
-
-                if _is_valid_staged_raster(relative_azimuth_filename, expected_shape=shape):
-                    logger.info(f"previously generated relative azimuth on {processing_date}: {relative_azimuth_filename}")
                 else:
+                    logger.info(f"previously generated sensor zenith on {processing_date}: {sensor_zenith_filename}")
+
+                if needs_relative_azimuth:
                     logger.info(f"generating relative azimuth on {processing_date}")
                     solar_azimuth = granule.solar_azimuth(band)
                     sensor_azimuth = granule.sensor_azimuth(band)
-                    relative_azimuth_raster = Raster(np.abs(solar_azimuth - sensor_azimuth), geometry=sensor_azimuth.geometry)
+                    az_geometry = (
+                        getattr(sensor_azimuth, "geometry", None)
+                        or getattr(solar_azimuth, "geometry", None)
+                        or geometry
+                    )
+                    relative_azimuth_raster = Raster(np.abs(solar_azimuth - sensor_azimuth), geometry=az_geometry)
                     logger.info(f"writing relative azimuth on {processing_date}: {relative_azimuth_filename}")
                     _atomic_write_geotiff(relative_azimuth_raster, relative_azimuth_filename)
+                else:
+                    logger.info(f"previously generated relative azimuth on {processing_date}: {relative_azimuth_filename}")
 
             except VIIRSUnavailableError as e:
                 if (datetime.now(timezone.utc).date() - processing_date).days > 4:
