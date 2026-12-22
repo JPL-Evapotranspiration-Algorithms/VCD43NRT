@@ -1,4 +1,6 @@
 from datetime import date, datetime, timezone
+import threading
+import time
 
 import pytest
 
@@ -13,11 +15,12 @@ def test_query_date_boundaries(value):
 
 
 class FakeQuery:
-    def __init__(self, granules=None, error=None, fail_attempts: int = 0):
+    def __init__(self, granules=None, error=None, fail_attempts: int = 0, delay: float = 0.0):
         self.calls = []
         self.granules = granules
         self.error = error
         self.fail_attempts = fail_attempts
+        self.delay = delay
         self.get_calls = 0
 
     def __getattr__(self, name):
@@ -28,6 +31,8 @@ class FakeQuery:
 
     def get(self):
         self.get_calls += 1
+        if self.delay > 0.0:
+            time.sleep(self.delay)
         if self.error is not None and (self.fail_attempts == 0 or self.get_calls <= self.fail_attempts):
             raise self.error
         return self.granules
@@ -47,7 +52,7 @@ def granule(timestamp, name):
         ("JPSS2", "VCD43NRT_VJ209GA_CONCEPT_ID", None, ("short_name", ("VJ209GA",))),
     ],
 )
-def test_query_filters_and_sorts_granules(monkeypatch, mission, env, override, expected):
+def test_query_filters_and_sorts_granules(monkeypatch, tmp_path, mission, env, override, expected):
     if override is None:
         monkeypatch.delenv(env, raising=False)
     else:
@@ -57,7 +62,13 @@ def test_query_filters_and_sorts_granules(monkeypatch, mission, env, override, e
     query = FakeQuery([later, earlier])
     monkeypatch.setattr(VIIRS_query.earthaccess, "granule_query", lambda: query)
 
-    result = VIIRS_query.VIIRS_CMR_query("2026-10-01", "2026-10-02", mission, tile="h08v05")
+    result = VIIRS_query.VIIRS_CMR_query(
+        "2026-10-01",
+        "2026-10-02",
+        mission,
+        tile="h08v05",
+        cache_dir=tmp_path,
+    )
 
     assert result == [earlier, later]
     assert expected in query.calls
@@ -68,7 +79,7 @@ def test_query_filters_and_sorts_granules(monkeypatch, mission, env, override, e
     )
 
 
-def test_query_retries_transient_cmr_errors_and_succeeds(monkeypatch):
+def test_query_retries_transient_cmr_errors_and_succeeds(monkeypatch, tmp_path):
     sleeps = []
     monkeypatch.setattr(VIIRS_query.time, "sleep", lambda s: sleeps.append(s))
     expected_granules = [granule("2026-10-01T00:00:00Z", "ok")]
@@ -85,6 +96,7 @@ def test_query_retries_transient_cmr_errors_and_succeeds(monkeypatch):
         "SNPP",
         retries=3,
         backoff_seconds=1.0,
+        cache_dir=tmp_path,
     )
 
     assert result == expected_granules
@@ -92,12 +104,95 @@ def test_query_retries_transient_cmr_errors_and_succeeds(monkeypatch):
     assert len(sleeps) == 2
 
 
-def test_query_reports_cmr_failure_after_exhausting_retries(monkeypatch):
+def test_query_reports_cmr_failure_after_exhausting_retries(monkeypatch, tmp_path):
     sleeps = []
     monkeypatch.setattr(VIIRS_query.time, "sleep", lambda s: sleeps.append(s))
     query = FakeQuery(error=RuntimeError("network failed"))
     monkeypatch.setattr(VIIRS_query.earthaccess, "granule_query", lambda: query)
+
     with pytest.raises(CMRServerUnreachable, match="network failed"):
-        VIIRS_query.VIIRS_CMR_query("2026-10-01", "2026-10-02", "SNPP", retries=3, backoff_seconds=1.0)
+        VIIRS_query.VIIRS_CMR_query(
+            "2026-10-01",
+            "2026-10-02",
+            "SNPP",
+            retries=3,
+            backoff_seconds=1.0,
+            cache_dir=tmp_path,
+        )
+
     assert query.get_calls == 3
     assert len(sleeps) == 2
+
+
+def test_query_disk_cache_hits_and_ttl_expiration(monkeypatch, tmp_path):
+    expected_granules = [granule("2026-10-01T00:00:00Z", "cached")]
+    query = FakeQuery(granules=expected_granules)
+    monkeypatch.setattr(VIIRS_query.earthaccess, "granule_query", lambda: query)
+
+    now = [1_700_000_000.0]
+    monkeypatch.setattr(VIIRS_query.time, "time", lambda: now[0])
+
+    first = VIIRS_query.VIIRS_CMR_query(
+        "2026-10-01",
+        "2026-10-02",
+        "SNPP",
+        cache_dir=tmp_path,
+        cache_ttl_seconds=60.0,
+    )
+    second = VIIRS_query.VIIRS_CMR_query(
+        "2026-10-01",
+        "2026-10-02",
+        "SNPP",
+        cache_dir=tmp_path,
+        cache_ttl_seconds=60.0,
+    )
+    assert first == expected_granules
+    assert second == expected_granules
+    assert query.get_calls == 1
+
+    now[0] += 61.0
+    third = VIIRS_query.VIIRS_CMR_query(
+        "2026-10-01",
+        "2026-10-02",
+        "SNPP",
+        cache_dir=tmp_path,
+        cache_ttl_seconds=60.0,
+    )
+    assert third == expected_granules
+    assert query.get_calls == 2
+
+
+def test_query_concurrent_cache_deduplication(monkeypatch, tmp_path):
+    expected_granules = [granule("2026-10-01T00:00:00Z", "shared")]
+    query = FakeQuery(granules=expected_granules, delay=0.05)
+    monkeypatch.setattr(VIIRS_query.earthaccess, "granule_query", lambda: query)
+
+    results = []
+    errors = []
+    lock = threading.Lock()
+
+    def worker():
+        try:
+            res = VIIRS_query.VIIRS_CMR_query(
+                "2026-10-01",
+                "2026-10-02",
+                "SNPP",
+                cache_dir=tmp_path,
+                cache_ttl_seconds=600.0,
+            )
+            with lock:
+                results.append(res)
+        except Exception as exc:
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    assert len(results) == 4
+    assert all(res == expected_granules for res in results)
+    assert query.get_calls == 1
