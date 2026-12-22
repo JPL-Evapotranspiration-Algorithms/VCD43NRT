@@ -1,16 +1,16 @@
 # VCD43NRT Diagnostic Report & `v1.7.0` Development Plan
 
-**Context:** ECOSTRESS Collection 3 High-Concurrency Scaling & Cross-Package I&T Readiness (Issue `#16`, post-`#14` / `v1.6.0`)
+**Context:** ECOSTRESS Collection 3 High-Concurrency Scaling & Cross-Package I&T Readiness (Issues `#14` and `#16` closed; follow-up issues `#18`–`#23` opened)
 **Repository:** `JPL-Evapotranspiration-Algorithms/VCD43NRT`
-**Branch / Baseline:** `performance_improvements` (`f19eb8c`, pushed; working tree clean prior to docs updates)
+**Branch / Baseline:** `performance_improvements` (`59f7e5c`, pushed to `upstream/performance_improvements`; working tree clean)
 **Current Baseline Version:** `v1.6.0` (2026-11-17)
-**Target Release:** `v1.7.0` (December 2026 — implementation & verification complete; pending final docs commit & tag)
+**Target Release:** `v1.7.0` (December 2026 — Wave 1 implementation & local verification complete; pending tag/release & I&T parity soak)
 
 ---
 
 ## 1. Executive Summary
 
-While `v1.5.0` and `v1.6.0` resolved the output-directory and staging-raster race conditions tracked under Issue `#14` (PID/UUID atomic GeoTIFF writes, `SoftFileLock` granule promotion, CMR query retry backoff, and corrupt-staging recovery), the Wave 1 scaling work for `v1.7.0` (Issue `#16`) is now implemented and verified locally on `performance_improvements` (`f19eb8c`), with all 66 Python unit tests and 5 Rust unit tests passing.
+Issues `#14` and `#16` are closed ahead of I&T, and follow-up issues `#18`–`#23` are tracked on GitHub to cover remaining scaling, cache-integrity, packaging, and release-verification items. Wave 1 scaling changes on `performance_improvements` (`59f7e5c`) are pushed to `upstream/performance_improvements`, with all 66 Python unit tests and 5 Rust unit tests passing locally.
 
 Status across the original `v1.7.0` focus areas:
 
@@ -23,18 +23,18 @@ Status across the original `v1.7.0` focus areas:
 
 ---
 
-## 2. Issue Triage Matrix (`v1.6.0` vs. `v1.7.0`)
+## 2. Issue Triage & Post-`v1.7.0` Backlog (`#18`–`#23`)
 
-| Area / Defect | Baseline (`v1.6.0`) | Current Status (`performance_improvements` / `v1.7.0`) |
+| Issue / Area | Status | Planned Strategy & Target Cycle |
 | :--- | :--- | :--- |
-| **Granule Promotion & Staged Raster Races (`#14`)** | Resolved | **Verified**; covered alongside batched `BRDF_parameters()` tests |
-| **Unbatched 17-Day Window in `BRDF_parameters()` (`#16`)** | Open | **Implemented & verified** (`f19eb8c`) |
-| **Shared TTL CMR Disk Cache & `Client-Id`** | Open | **Implemented & verified** (`tests/test_viirs_query.py`) |
-| **`.h5` Cache-Hit Validation & Per-Granule Locking** | Open | **Implemented & verified** (`tests/test_concurrency_and_downloads.py`) |
-| **Download Thread Cap & Socket Timeouts** | Open | **Implemented & verified** (`download_threads`, `lock_timeout`) |
-| **`GEOS5FP` Forwarding & Mosaic Fast Paths** | Open | **Implemented & verified** (`client_id` forwarding; verify mosaic integrity in I&T) |
-| **Native Rust Unit Tests (`cargo test`)** | Open (`0` tests) | **Resolved** (5 unit tests passing) |
-| **Documentation, Citations & Skill Hygiene** | Open | **In progress** (`README.md` BibTeX/DOIs, `clean-code-blocks` skill updated, plan updated) |
+| **#14 — Concurrency races** | **Closed** | Superseded by `v1.5.0`/`v1.6.0` atomic GeoTIFF writes, staging isolation, and `SoftFileLock` promotion. |
+| **#16 — CMR rate limiting** | **Closed** | Wave 1 batching, `.cmr_cache/`, `Client-Id`, and `download_threads` shipped; re-open or track via `#18`/`#20` if throttling persists. |
+| **#23 — `v1.7.0` tag & `11x` -> `14–16x` I&T parity** | **Open (Gate 1)** | Tag `v1.7.0` on `59f7e5c` (after verifying `README.md` in `HEAD`), wire `harmonized-landsat-sentinel v2.6.0`, rebuild `ecostress-level-2-3-4` (`linux/amd64`), and hold `11x` parity (`BuildID == "0700"`, `equal_nan=True`) before ramping. |
+| **#19 — Fast-path cache guards & albedo previews** | **Open (Gate 2)** | Wrap `Raster.open()` fast paths in `VIIRSGranule.get_NDVI()` / `get_albedo()` and `VCD43NRT.NDVI()` / `albedo()` with quarantine/recompute checks; align `get_albedo()` `save_preview` output. |
+| **#21 — `JPSS2` (`VJ209GA`) default concept ID** | **Open (Gate 2)** | Verify LP DAAC V002 concept ID before setting a default in `VIIRS_MISSIONS`; preserve `VCD43NRT_VJ209GA_CONCEPT_ID` overrides and `short_name` fallback. |
+| **#22 — Examples & CI hygiene** | **Open (Gate 2)** | Replace hardcoded `/Users/gregoryhalverson/data/...` defaults in `examples/compare_outputs.py`, update `examples/example_VCD43NRT.py` docstring, and review `performance_improvements` CI triggers. |
+| **#20 — Download socket timeouts & attribution** | **Open (Gate 3)** | Wire explicit socket timeout/session controls where supported by `earthaccess` (retaining `TypeError` fallback) and separate timeout vs. HDF5-validation diagnostics. |
+| **#18 — Cross-process CMR quota & `SoftFileLock` scope** | **Open (Gate 3)** | Add opt-in, env-backed cross-process CMR slot gating with stale-lease recovery and narrow `SoftFileLock` lifetimes in `download_granules()` for `14–16x` soak testing. |
 
 ---
 
@@ -70,16 +70,17 @@ To remain a safe, mission-agnostic utility out of the box while scaling cleanly 
 
 * **Task 3.1 (`VCD43NRT/VCD43NRT.py`):** `client_id` forwarding to `GEOS5FP` verified.
 * **Task 3.2 (`rust/src/lib.rs`):** 5 native Rust unit tests passing (`cargo fmt --check` and `cargo test`).
-* **Task 3.3 (`README.md`, `clean-code-blocks` skill, plan):** Update `README.md` (Citing this Package BibTeX under Contributors including Crystal Schaaf's BRDF/albedo paper and LP DAAC V002 dataset DOIs, plus `v1.7.0` release notes), commit docs changes, and keep `rasters` v1.21.0 edge cases (`Raster.origin`, `Raster.rescale`, `mosaic` iterators, `to_COG`) in mind during I&T.
+* **Task 3.3 (`README.md`, `fish-shell-workflows` skill, plan):** Plan update committed at `59f7e5c`; confirm `README.md` `v1.7.0` BibTeX/DOI state in `HEAD`, keep `fish` scripts free of heredocs and explicit-flag-quoted, and track remaining `examples/` and CI trigger cleanup under `#22`.
 
 ### Milestone 4: Cross-Repo I&T Handoff (Pending Release)
 
 * **Task 4.1–4.2 (`tests/test_viirs_query.py`, `tests/test_concurrency_and_downloads.py`, `tests/test_exceptions.py`):** All 66 Python tests passing.
 * **Task 4.3 (Wave 1 -> Wave 3 Coordination):**
-  * Commit and push `README.md` and this development plan update, then tag/release `VCD43NRT v1.7.0`.
+  * Tag and release `VCD43NRT v1.7.0` on `59f7e5c` (tracked in `#23`).
   * Complete post-`VCD43NRT` `harmonized-landsat-sentinel v2.6.0` `HLS2Connection.search()` wiring.
   * Pin updated packages in `ECOv003-L2T-STARS`, `JET3`, and `ECOv003-L3T-L4T-JET` with `HLS_CONCURRENCY_QUOTA` propagation and co-budgeted `VCD43NRT` quota controls.
   * Build the `linux/amd64` `ecostress-level-2-3-4` I&T container and verify `np.array_equal(..., equal_nan=True)` and `BuildID == "0700"` parity before ramping beyond `11x`.
+  * Schedule post-I&T follow-up PRs for `#19`, `#21`, `#22`, `#20`, and `#18`.
 
 ---
 
@@ -87,5 +88,5 @@ To remain a safe, mission-agnostic utility out of the box while scaling cleanly 
 
 * **Native Rust Unit Tests:** `cargo test --locked --manifest-path rust/Cargo.toml` — **5 passed**
 * **Local `VCD43NRT` Suite:** `make install` + `make test` — **66 passed** (Python 3.14.11)
-* **Git Sync:** `performance_improvements` at `f19eb8c` pushed to `origin`
-* **Remaining:** Commit `README.md` and development plan updates, tag `v1.7.0`, and run pilot I&T parity checks[cite: 8]
+* **Git Sync:** `performance_improvements` at `59f7e5c` pushed to `upstream/performance_improvements` (working tree clean)
+* **Remaining:** Tag `v1.7.0` (`#23`), run pilot `11x` -> `14–16x` I&T parity checks, and execute follow-up issues `#18`–`#22`
