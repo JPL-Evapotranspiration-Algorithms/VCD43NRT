@@ -29,31 +29,31 @@ References:
 """
 
 import argparse
+import inspect
 import json
 import logging
 import os
 import shutil
 import sys
 import uuid
-from datetime import date, timedelta, datetime, timezone
-from glob import glob
-from os.path import abspath, expanduser, join, basename, splitext, exists, dirname
-from typing import Optional, Sequence, Union, List
 import warnings
-import dateutil
-import numpy as np
-from dateutil import parser
-from filelock import SoftFileLock
-from matplotlib.colors import Colormap
-from pytictoc import TicToc
+from datetime import date, datetime, timedelta, timezone
+from glob import glob
+from os.path import abspath, basename, dirname, exists, expanduser, join, splitext
+from typing import List, Optional, Sequence, Union
 
 import colored_logging as cl
-import sun_angles
-
+import dateutil
+import numpy as np
 import rasters
-from rasters import Raster, RasterGeometry, Point, Polygon
+import sun_angles
+from dateutil import parser
+from filelock import SoftFileLock
 from GEOS5FP import GEOS5FP, FailedGEOS5FPDownload
-from modland import find_modland_tiles, parsehv, generate_modland_grid
+from matplotlib.colors import Colormap
+from modland import find_modland_tiles, generate_modland_grid, parsehv
+from pytictoc import TicToc
+from rasters import Point, Polygon, Raster, RasterGeometry
 
 if __package__:
     try:
@@ -65,6 +65,7 @@ if __package__:
             "or install a prebuilt wheel matching your Python version and platform."
         ) from exc
     from .BRDF import bidirectional_reflectance
+    from .constants import DEFAULT_CLIENT_ID
     from .exceptions import (
         AuxiliaryDownloadFailed,
         BRDFRetrievalFailed,
@@ -73,16 +74,18 @@ if __package__:
         VCD43NRTError,
         VIIRSUnavailableError,
     )
-    from .VIIRSDownloader import VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI
-    from .VNP09GA import VNP09GA
-    from .VJ109GA import VJ109GA
-    from .VNP09GA_granule import VNP09GAGranule
+    from .VIIRS import VIIRS
     from .VIIRS_granule import ALBEDO_COLORMAP, NDVI_COLORMAP, _atomic_write_geotiff
     from .VIIRS_missions import normalize_mission
+    from .VIIRSDownloader import VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI
+    from .VJ109GA import VJ109GA
+    from .VNP09GA import VNP09GA
+    from .VNP09GA_granule import VNP09GAGranule
     from .version import __version__ as version
 else:  # pragma: no cover - direct script execution fallback
     from _brdf_rust import nrt_brdf_all
     from BRDF import bidirectional_reflectance
+    from constants import DEFAULT_CLIENT_ID
     from exceptions import (
         AuxiliaryDownloadFailed,
         BRDFRetrievalFailed,
@@ -91,12 +94,13 @@ else:  # pragma: no cover - direct script execution fallback
         VCD43NRTError,
         VIIRSUnavailableError,
     )
-    from VIIRSDownloader import VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI
-    from VNP09GA import VNP09GA
-    from VJ109GA import VJ109GA
-    from VNP09GA_granule import VNP09GAGranule
+    from VIIRS import VIIRS
     from VIIRS_granule import ALBEDO_COLORMAP, NDVI_COLORMAP, _atomic_write_geotiff
     from VIIRS_missions import normalize_mission
+    from VIIRSDownloader import VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI
+    from VJ109GA import VJ109GA
+    from VNP09GA import VNP09GA
+    from VNP09GA_granule import VNP09GAGranule
     from version import __version__ as version
 
 # Default BRDF weighting: use weighted least squares regression for inversion
@@ -107,6 +111,18 @@ DEFAULT_WEIGHTED = True
 DEFAULT_SCALE = 1.87
 
 logger = logging.getLogger(__name__)
+
+
+def _init_geos5fp(connection: GEOS5FP, client_id: str) -> GEOS5FP:
+    if connection is None or not isinstance(connection, type):
+        return connection
+    params = inspect.signature(connection).parameters
+    if "client_id" in params:
+        return connection(client_id=client_id)
+    try:
+        return connection(client_id=client_id)
+    except TypeError:
+        return connection()
 
 
 def _calculate_sza(
@@ -324,6 +340,9 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
             mission: str = "SNPP",
             mission_priority: Optional[Sequence[str]] = None,
             fallback_mode: bool = False,
+            client_id: str = DEFAULT_CLIENT_ID,
+            download_threads: int = VIIRS.DEFAULT_DOWNLOAD_THREADS,
+            lock_timeout: float = VIIRS.DEFAULT_LOCK_TIMEOUT,
             VNP43NRT_directory: str = None,
             VNP43NRT_staging_directory: str = None):
         if VCD43NRT_directory is not None and VNP43NRT_directory is not None:
@@ -340,7 +359,7 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
             )
         if VNP43NRT_staging_directory is not None:
             warnings.warn(
-                "VNP43NRT_staging_directory is deprecated; use VCD43NRT_staging_directory.",
+                "VCD43NRT_staging_directory is deprecated; use VCD43NRT_staging_directory.",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -372,6 +391,7 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
         VCD43NRT_directory = abspath(expanduser(VCD43NRT_directory))
         VCD43NRT_staging_directory = abspath(expanduser(VCD43NRT_staging_directory))
 
+        self.client_id = client_id
         self.vnp09ga = product_class(
             working_directory=working_directory,
             download_directory=download_directory,
@@ -380,12 +400,21 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
             mission=mission,
             mission_priority=mission_priority,
             fallback_mode=fallback_mode,
+            client_id=self.client_id,
+            download_threads=download_threads,
+            lock_timeout=lock_timeout,
         )
 
         if GEOS5FP_connection is None:
-            GEOS5FP_connection = GEOS5FP(
-                download_directory=GEOS5FP_download,
-            )
+            geos5fp_kwargs = {"download_directory": GEOS5FP_download}
+            if "client_id" in inspect.signature(GEOS5FP).parameters:
+                geos5fp_kwargs["client_id"] = self.client_id
+            try:
+                GEOS5FP_connection = GEOS5FP(**geos5fp_kwargs)
+            except TypeError:
+                GEOS5FP_connection = GEOS5FP(download_directory=GEOS5FP_download)
+        else:
+            GEOS5FP_connection = _init_geos5fp(GEOS5FP_connection, self.client_id)
 
         self.VNP09GA_directory = VNP09GA_directory
         self.VCD43NRT_directory = VCD43NRT_directory

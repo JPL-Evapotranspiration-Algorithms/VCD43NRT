@@ -284,3 +284,37 @@ def test_bidirectional_reflectance_handles_all_nan_inputs():
     out = bidirectional_reflectance(wsa, bsa, sza, aot)
     assert out.shape == (1, 2)
     assert np.isfinite(out).all()
+
+def test_vcd43nrt_forwards_client_id_and_geos5fp(tmp_path, monkeypatch):
+    captured = {}
+
+    class FakeVIIRS:
+        mission = "SNPP"
+        mission_priority = ("SNPP",)
+        fallback_mode = False
+
+        def __init__(self, **kwargs):
+            captured["viirs_kwargs"] = kwargs
+
+    class FakeGEOS5FP:
+        def __init__(self, client_id=None, download_directory=None):
+            captured["geos5fp_init"] = {"client_id": client_id, "download_directory": download_directory}
+
+    monkeypatch.setattr(proc_mod, "VNP09GA", FakeVIIRS)
+    monkeypatch.setattr(proc_mod, "GEOS5FP", FakeGEOS5FP)
+
+    processor = proc_mod.VCD43NRT(
+        working_directory=str(tmp_path),
+        client_id="JPL-VCD43NRT-TEST",
+        download_threads=1,
+        lock_timeout=45.0,
+    )
+
+    assert processor.client_id == "JPL-VCD43NRT-TEST"
+    assert captured["viirs_kwargs"]["client_id"] == "JPL-VCD43NRT-TEST"
+    assert captured["viirs_kwargs"]["download_threads"] == 1
+    assert captured["viirs_kwargs"]["lock_timeout"] == 45.0
+    assert captured["geos5fp_init"]["client_id"] == "JPL-VCD43NRT-TEST"
+
+    sentinel = object()
+    assert proc_mod._init_geos5fp(sentinel, "JPL-VCD43NRT-TEST") is sentinel
