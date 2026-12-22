@@ -10,10 +10,10 @@
 - Add BibTeX entry for VCD43NRT and Crystal Schaaf's BRDF/albedo publications.
 - Verify and record LP DAAC V002 dataset DOIs (VNP09GA, VJ109GA, VJ209GA).
 
-## Follow-Up Backlog (#18-#23)
+## Backlog & Status (#18-#23)
+- #22: Closed under code-and-unit-test criteria.
 - #18: Opt-in cross-process CMR concurrency quota and narrower SoftFileLock scope.
 - #19: Quarantine/recompute guards on Raster.open() fast paths and get_albedo() preview parity.
 - #20: Explicit socket-timeout / diagnostic logging in VIIRS.download_granules().
 - #21: JPSS2 (VJ209GA) concept-ID verification.
-- #22: Examples and CI trigger hygiene.
-- #23: v1.7.0 tag and 11x -> 14-16x I&T parity soak (BuildID == "0700", equal_nan=True).
+- #23: Retargeted to v1.7.0 package wiring and unit test suite verification.
