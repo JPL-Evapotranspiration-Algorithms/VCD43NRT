@@ -6,7 +6,7 @@ The data-access layer supports Suomi NPP plus equivalent JPSS VIIRS products for
 
 The package uses Python for VIIRS data access, raster preparation, and output writing, and a Rust BRDF solver exposed through PyO3 for array processing.
 
-## Contributors 
+## Contributors
 
 Gregory H. Halverson (they/them)<br>
 [gregory.h.halverson@jpl.nasa.gov](mailto:gregory.h.halverson@jpl.nasa.gov)<br>
@@ -92,10 +92,10 @@ make install
 
 ### Unit Tests
 
-Run the unit tests for this package with the `tests` make target:
+Run the unit tests for this package with the `test` make target:
 
 ```bash
-make tests
+make test
 ```
 
 ### Smoke Test
@@ -110,7 +110,7 @@ For a longer synthetic-data test of the Rust binding and progress bar, run
 this in a terminal after installing the package:
 
 ```bash
-python examples/test_brdf_progress.py
+python examples/brdf_progress_test_usage.py
 ```
 
 Use `--pixels 1000000` to increase the workload if the default finishes too
@@ -409,7 +409,7 @@ albedo.to_geotiff("albedo_output.tif")
 
 The default directory structure created by VCD43NRT:
 
-```
+```text
 ~/data/VCD43NRT/
 ├── VNP09GA_products/          # Surface reflectance data
 ├── VCD43NRT_products/         # Output BRDF/albedo granules
@@ -446,6 +446,29 @@ except AuxiliaryDownloadFailed as e:
 except Exception as e:
     print(f"Unexpected error: {e}")
 ```
+
+## Known Issues
+
+- **Unbatched 17-day CMR & download amplification (Issue `#16`):** `BRDF_parameters()` currently retrieves `[date_UTC - 16 days .. date_UTC]` day-by-day, multiplying CMR queries and `earthaccess.download()` sessions under high worker concurrency.
+- **No shared CMR disk cache or `Client-Id` header:** `VIIRS_CMR_query()` does not yet persist TTL-bounded query caches under `.cache/cmr/` or send an explicit `Client-Id` header for CMR Operations attribution.
+- **Unvalidated `.h5` cache hits & missing download locks:** `VIIRS.download_granules()` skips existing `.h5` files based on `exists()` without re-validating HDF5 integrity or acquiring per-granule locks across overlapping 17-day windows.
+- **Unforwarded `client_id` & mosaic fast-path checks:** `VCD43NRT` does not forward `client_id` into `GEOS5FP`, and `albedo()`/`NDVI()` return existing mosaic files without an integrity guard.
+- **JPSS-2 default concept ID:** `VIIRS_MISSIONS["JPSS2"]` relies on `VCD43NRT_VJ209GA_CONCEPT_ID` rather than a built-in default concept ID.
+- **Legacy paths in comparison helper:** `examples/compare_outputs.py` retains legacy local example paths from Julia-vs-Rust validation.
+
+## Release History
+
+| Version | Date (UTC) | Summary |
+| :--- | :--- | :--- |
+| **`v1.7.0`** *(in dev)* | 2026-12 | Planned Wave 1 scaling release: 17-day CMR/download batching (`#16`), TTL CMR disk cache, `Client-Id` header, `.h5` cache-hit validation and per-granule locking, configurable download threads, and `GEOS5FP` forwarding. |
+| **`v1.6.0`** | 2026-11-17 | Added `SoftFileLock` granule promotion guards (`#14`), corrupt-staging raster detection and auto-removal, and CMR query retry backoff (`CMR_RETRIES`, `CMR_BACKOFF_SECONDS`). |
+| **`v1.5.0`** | 2026-11-16 | Consolidated domain exceptions, added PID/UUID atomic GeoTIFF writes and staged granule directories, and hardened HDF5 download validation. |
+| **`v1.4.0`** | 2026-11-14 | Updated MODLAND/PyO3 packaging, CI checks, and `earthaccess` warning filters. |
+| **`v1.3.0`** | 2026-11-10 | Updated `GEOS5FP` dependency floor and progress bar integration. |
+| **`v1.2.0`** | 2026-11-10 | Bumped `GEOS5FP` dependency for download fixes. |
+| **`v1.1.0`** | 2026-11-10 | Added `tqdm` callback support, Jupyter detection, and `indicatif` stdout progress tests. |
+| **`v1.0.2`** | 2026-11-07 | Follow-up initial release tag. |
+| **`v1.0.1`** | 2026-11-07 | Initial release adapted from ECOSTRESS VIIRS processing with JPSS mission support and Rust `_brdf_rust` solver. |
 
 ## Notes
 
