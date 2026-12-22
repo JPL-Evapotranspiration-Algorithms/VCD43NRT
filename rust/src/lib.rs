@@ -543,3 +543,120 @@ fn _brdf_rust(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(nrt_brdf_all, module)?)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_observations(count: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let mut y = Vec::with_capacity(count);
+        let mut sz = Vec::with_capacity(count);
+        let mut vz = Vec::with_capacity(count);
+        let mut rz = Vec::with_capacity(count);
+
+        for index in 0..count {
+            let i = index as f64;
+            let solar = 20.0 + i * 2.1;
+            let sensor = 3.0 + i * 1.3;
+            let azimuth = 8.0 + i * 7.0;
+            sz.push(solar);
+            vz.push(sensor);
+            rz.push(azimuth);
+            y.push(0.3 + 0.2 * kvol(solar, sensor, azimuth) - 0.1 * kgeo(solar, sensor, azimuth));
+        }
+
+        (y, sz, vz, rz)
+    }
+
+    #[test]
+    fn nadir_kernels_are_zero() {
+        assert!(kvol(0.0, 0.0, 0.0).abs() < 1e-12);
+        assert!(kgeo(0.0, 0.0, 0.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn inverse_3x3_rejects_singular_and_non_finite_matrices() {
+        let singular = [[0.0; 3]; 3];
+        assert!(inverse_3x3(singular).is_none());
+
+        let non_finite = [
+            [f64::NAN, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        assert!(inverse_3x3(non_finite).is_none());
+    }
+
+    #[test]
+    fn weighted_and_unweighted_fit_produce_finite_nadir_and_counts() {
+        let observations = 12;
+        let (y, sz, vz, rz) = synthetic_observations(observations);
+        let noon = [35.0];
+
+        for weighted in [false, true] {
+            let result = process_chunk(
+                ChunkInput {
+                    reflectance: &y,
+                    solar_zenith: &sz,
+                    sensor_zenith: &vz,
+                    relative_azimuth: &rz,
+                    solar_noon: &noon,
+                    pixel_count: 1,
+                    observation_count: observations,
+                    first_pixel: 0,
+                },
+                weighted,
+                1.87,
+            )
+            .unwrap();
+            assert_eq!(result.len(), OUTPUT_COLUMNS);
+            assert!(result[..8].iter().all(|value| value.is_finite()));
+            assert_eq!(result[8], observations as f64);
+        }
+    }
+
+    #[test]
+    fn fewer_than_seven_finite_observations_returns_nan_row() {
+        let result = process_chunk(
+            ChunkInput {
+                reflectance: &[0.2, f64::NAN, 0.3, f64::NAN, 0.4, f64::NAN],
+                solar_zenith: &[10.0; 6],
+                sensor_zenith: &[2.0; 6],
+                relative_azimuth: &[5.0; 6],
+                solar_noon: &[30.0],
+                pixel_count: 1,
+                observation_count: 6,
+                first_pixel: 0,
+            },
+            true,
+            1.87,
+        )
+        .unwrap();
+        assert!(result.iter().all(|value| value.is_nan()));
+    }
+
+    #[test]
+    fn singular_matrix_reports_pixel_index() {
+        let observations = 8;
+        let y = vec![0.3; observations];
+        let angle = vec![20.0; observations];
+        let noon = [35.0];
+
+        let err = process_chunk(
+            ChunkInput {
+                reflectance: &y,
+                solar_zenith: &angle,
+                sensor_zenith: &angle,
+                relative_azimuth: &angle,
+                solar_noon: &noon,
+                pixel_count: 1,
+                observation_count: observations,
+                first_pixel: 42,
+            },
+            true,
+            1.87,
+        )
+        .unwrap_err();
+        assert_eq!(err, 42);
+    }
+}
