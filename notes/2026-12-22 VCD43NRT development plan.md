@@ -2,74 +2,74 @@
 
 **Context:** ECOSTRESS Collection 3 High-Concurrency Scaling & Cross-Package I&T Readiness (Issue `#16`, post-`#14` / `v1.6.0`)
 **Repository:** `JPL-Evapotranspiration-Algorithms/VCD43NRT`
+**Branch / Baseline:** `performance_improvements` (`f19eb8c`, pushed; working tree clean prior to docs updates)
 **Current Baseline Version:** `v1.6.0` (2026-11-17)
-**Target Release:** `v1.7.0` (December 2026)
+**Target Release:** `v1.7.0` (December 2026 — implementation & verification complete; pending final docs commit & tag)
 
 ---
 
 ## 1. Executive Summary
 
-While `v1.5.0` and `v1.6.0` resolved the output-directory and staging-raster race conditions tracked under Issue `#14` (PID/UUID atomic GeoTIFF writes, `SoftFileLock` granule promotion, CMR query retry backoff, and corrupt-staging recovery), large-scale ECOSTRESS Collection 3 reprocessing (~100 concurrent workers) still experiences severe I/O stalls and throttling under Issue `#16`.
+While `v1.5.0` and `v1.6.0` resolved the output-directory and staging-raster race conditions tracked under Issue `#14` (PID/UUID atomic GeoTIFF writes, `SoftFileLock` granule promotion, CMR query retry backoff, and corrupt-staging recovery), the Wave 1 scaling work for `v1.7.0` (Issue `#16`) is now implemented and verified locally on `performance_improvements` (`f19eb8c`), with all 66 Python unit tests and 5 Rust unit tests passing.
 
-The primary remaining bottlenecks and verification gaps in `VCD43NRT v1.6.0` / `v1.7.0` are:
+Status across the original `v1.7.0` focus areas:
 
-* **Unbatched 17-Day CMR & Download Amplification (`17×`):** `BRDF_parameters()` loops day-by-day over `[date_UTC - 16 days .. date_UTC]`, triggering separate per-day CMR searches and per-granule `earthaccess.download()` sessions
-* **Missing Shared CMR Disk Cache & `Client-Id` Attribution:** `VIIRS_CMR_query()` has no TTL-backed on-disk cache (unlike `GEOS5FP` and `harmonized-landsat-sentinel`) and sends no explicit `Client-Id` header for CMR Operations log attribution
-* **Unvalidated `.h5` Cache Hits & Missing Cross-Worker Download Locks:** `VIIRS.download_granules()` skips existing `.h5` files on `Path.exists()` without `_validate_hdf5_file()` and without per-granule locking across overlapping 17-day windows
-* **Unbounded Connection Fan-Out & Missing Downstream Forwarding:** `earthaccess.download()` threads/timeouts are not explicitly constrained for multi-worker batch jobs, `GEOS5FP` is instantiated without forwarding `client_id`, and `albedo()`/`NDVI()` mosaic fast paths lack integrity checks
-* **Empty Native Rust Unit Test Suite:** `cargo test` in `make test` currently executes `0` Rust unit tests because `rust/src/lib.rs` has no `#[cfg(test)]` module
+* **17-Day CMR & Download Batching (`17x`):** **Implemented & verified** — `BRDF_parameters()` performs a single `[start_date, end_date]` `_search_with_fallback()` + `add_granules()` call and a single batched `download_granules()` call per window.
+* **Shared CMR Disk Cache & `Client-Id` Attribution:** **Implemented & verified** — TTL-bounded SHA-256 disk cache, `Client-Id` header attribution, and concurrency tests are in place (`tests/test_viirs_query.py`).
+* **`.h5` Cache-Hit Validation & Per-Granule Locking:** **Implemented & verified** — HDF5 validation, quarantine of corrupt files, and lock deduplication are covered in `tests/test_concurrency_and_downloads.py`.
+* **Connection Controls & Downstream Forwarding:** **Implemented & verified** — configurable `download_threads`, `lock_timeout`, and `GEOS5FP` `client_id` forwarding are in place.
+* **Native Rust Unit Tests (`cargo test`):** **Resolved** — 5 Rust unit tests in `rust/src/lib.rs` pass under `cargo test --locked --manifest-path rust/Cargo.toml`.
+* **Test Suite & `rasters` v1.21.0 Alignment:** **Resolved** — test stubs in `tests/test_concurrency_and_downloads.py` and `tests/test_exceptions.py` match strict `Raster` / `RasterGeometry` contracts and `_atomic_write_geotiff` staging.
 
 ---
 
 ## 2. Issue Triage Matrix (`v1.6.0` vs. `v1.7.0`)
 
-| Area / Defect | Current Status in `v1.6.0` | Target Action for `v1.7.0` |
+| Area / Defect | Baseline (`v1.6.0`) | Current Status (`performance_improvements` / `v1.7.0`) |
 | :--- | :--- | :--- |
-| **Granule Promotion & Staged Raster Races (`#14`)** | **Resolved** (`SoftFileLock`, `_atomic_write_geotiff`, `_is_valid_staged_raster`) | Retain; add regression coverage for concurrent overlap with batched downloads |
-| **Unbatched 17-Day Window in `BRDF_parameters()` (`#16`)** | **Open** (sequential per-day search/download) | Batch `[start_date, end_date]` search via `_search_with_fallback()` + `add_granules()` and download missing granules once |
-| **Shared TTL CMR Disk Cache & `Client-Id`** | **Open** (in-memory only; no `Client-Id` header) | Add SHA-256 `.cache/cmr/` TTL cache with atomic writes/locking and `DEFAULT_CLIENT_ID = "JPL-VCD43NRT"` |
-| **`.h5` Cache-Hit Validation & Per-Granule Locking** | **Open** (`exists()` only; no lock on `.h5` targets) | Validate cached `.h5` files with `_validate_hdf5_file()`, quarantine corrupt files, and guard downloads with per-granule locks |
-| **Download Thread Cap & Socket Timeouts** | **Open** (`earthaccess` defaults) | Expose configurable `download_threads` (conservative batch default) and timeout handling in `VIIRS.download_granules()` |
-| **`GEOS5FP` Forwarding & Mosaic Fast Paths** | **Open** (no `client_id` forwarding; raw `Raster.open` hit) | Forward `client_id` to `GEOS5FP(...)` (floor `GEOS5FP>=2.28.0` if required by I&T) and guard `albedo()`/`NDVI()` cache hits |
-| **Native Rust Unit Tests (`cargo test`)** | **Open** (`0` tests in `rust/src/lib.rs`) | Restore a `#[cfg(test)]` module in `rust/src/lib.rs` covering `kvol`, `kgeo`, `inverse_3x3`, and `process_chunk` |
-| **Repo & Packaging Hygiene** | **Open** (`.gitignore` `repomix-output.xml`, hardcoded path in `compare_outputs.py`) | Align `.gitignore` with `*-repomix*.xml` and keep `makefile` aligned with cross-repo conventions |
+| **Granule Promotion & Staged Raster Races (`#14`)** | Resolved | **Verified**; covered alongside batched `BRDF_parameters()` tests |
+| **Unbatched 17-Day Window in `BRDF_parameters()` (`#16`)** | Open | **Implemented & verified** (`f19eb8c`) |
+| **Shared TTL CMR Disk Cache & `Client-Id`** | Open | **Implemented & verified** (`tests/test_viirs_query.py`) |
+| **`.h5` Cache-Hit Validation & Per-Granule Locking** | Open | **Implemented & verified** (`tests/test_concurrency_and_downloads.py`) |
+| **Download Thread Cap & Socket Timeouts** | Open | **Implemented & verified** (`download_threads`, `lock_timeout`) |
+| **`GEOS5FP` Forwarding & Mosaic Fast Paths** | Open | **Implemented & verified** (`client_id` forwarding; verify mosaic integrity in I&T) |
+| **Native Rust Unit Tests (`cargo test`)** | Open (`0` tests) | **Resolved** (5 unit tests passing) |
+| **Documentation, Citations & Skill Hygiene** | Open | **In progress** (`README.md` BibTeX/DOIs, `clean-code-blocks` skill updated, plan updated) |
 
 ---
 
-## 3. Detailed `v1.7.0` Implementation Plan
+## 3. Milestone Status & Remaining Handoff Items
 
-### Milestone 1: CMR Batching, Caching & Attribution
+### Milestone 1: CMR Batching, Caching & Attribution (Complete)
 
-* **Task 1.1 (`VCD43NRT/constants.py`):** Add `DEFAULT_CLIENT_ID = "JPL-VCD43NRT"` and `CMR_CACHE_TTL_SECONDS = 600.0`
-* **Task 1.2 (`VCD43NRT/VIIRS_query.py`):** Add a TTL-backed SHA-256 on-disk cache (`<cache_dir>/.cmr_cache/`) with double-checked locking and atomic temp-file writes, plus `client_id` propagation where supported by `earthaccess` / session hooks
-* **Task 1.3 (`VCD43NRT/VCD43NRT.py`):** In `BRDF_parameters()`, issue a single `[start_date, end_date]` `_search_with_fallback()` + `add_granules()` call for `tile`, collect missing granules across the window, and call `download_granules()` once before the staging loop (preserving the `> 4`-day `VIIRSUnavailableError` guard)
+* **Task 1.1 (`VCD43NRT/constants.py`):** `DEFAULT_CLIENT_ID` and CMR cache TTL constants in place.
+* **Task 1.2 (`VCD43NRT/VIIRS_query.py`):** TTL-backed SHA-256 disk cache with locking and `Client-Id` attribution in place.
+* **Task 1.3 (`VCD43NRT/VCD43NRT.py`):** Batched 17-day search/registration and consolidated `download_granules()` committed in `f19eb8c`.
 
-### Milestone 2: HDF5 Cache Integrity, Locking & Connection Controls
+### Milestone 2: HDF5 Cache Integrity, Locking & Connection Controls (Complete)
 
-* **Task 2.1 (`VCD43NRT/VIIRS.py`):** Validate pre-existing `.h5` files with `_validate_hdf5_file()` before skipping; quarantine/remove unreadable or truncated files
-* **Task 2.2 (`VCD43NRT/VIIRS.py`):** Guard per-granule target downloads with a file lock and re-check existence/validity inside the lock so adjacent dates (`t` and `t+1`, sharing 16 of 17 days) deduplicate downloads
-* **Task 2.3 (`VCD43NRT/VIIRS.py`):** Accept `client_id` and optional `download_threads` (defaulting conservatively for batch workers) and pass them cleanly when supported by `earthaccess.download()`
+* **Task 2.1–2.3 (`VCD43NRT/VIIRS.py`):** HDF5 validation, quarantine, per-granule lock deduplication, and `download_threads` / `lock_timeout` controls verified.
 
-### Milestone 3: Downstream Wiring, Rust Unit Tests & Repo Hygiene
+### Milestone 3: Downstream Wiring, Rust Unit Tests & Docs/Hygiene (In Progress)
 
-* **Task 3.1 (`VCD43NRT/VCD43NRT.py`):** Forward `client_id` when constructing `GEOS5FP`, and verify `albedo()`/`NDVI()` cache-hit files are non-empty and readable before returning
-* **Task 3.2 (`rust/src/lib.rs`):** Add a `#[cfg(test)]` unit test module covering `kvol` and `kgeo` nadir normalization, `inverse_3x3` singular/non-finite rejection, `process_chunk` weighted vs. unweighted finite fits, `< 7` observation `NaN` rows, and chunk-global `Err(first_pixel + pixel)` reporting aligned with `tests/test_brdf_rust.py`
-* **Task 3.3 (`pyproject.toml`, `.gitignore`, `makefile`):** Keep `version = "1.7.0"`, evaluate bumping `GEOS5FP>=2.28.0` for the I&T wheel, ignore `*-repomix*.xml`, and verify `rust/Cargo.toml` remains clean (`cargo fmt`, `cargo clippy -D warnings`, `cargo test`)
+* **Task 3.1 (`VCD43NRT/VCD43NRT.py`):** `client_id` forwarding to `GEOS5FP` verified.
+* **Task 3.2 (`rust/src/lib.rs`):** 5 native Rust unit tests passing (`cargo fmt --check` and `cargo test`).
+* **Task 3.3 (`README.md`, `clean-code-blocks` skill, plan):** Update `README.md` (Citing this Package BibTeX under Contributors including Crystal Schaaf's BRDF/albedo paper and LP DAAC V002 dataset DOIs, plus `v1.7.0` release notes), commit docs changes, and keep `rasters` v1.21.0 edge cases (`Raster.origin`, `Raster.rescale`, `mosaic` iterators, `to_COG`) in mind during I&T.
 
-### Milestone 4: Tests & Cross-Repo I&T Handoff
+### Milestone 4: Cross-Repo I&T Handoff (Pending Release)
 
-* **Task 4.1 (`tests/test_viirs_query.py`):** Add unit tests for CMR disk-cache hits, TTL expiration, and concurrent cache deduplication
-* **Task 4.2 (`tests/test_concurrency_and_downloads.py`):** Add unit tests for corrupt cached `.h5` quarantine/re-download, cross-worker lock deduplication, and batched 17-day `BRDF_parameters()` retrieval
-* **Task 4.3 (Wave 1 → Wave 3 Coordination)**
-  * Release `VCD43NRT v1.7.0` and complete the post-`VCD43NRT` `harmonized-landsat-sentinel v2.6.0` `HLS2Connection.search()` wiring
-  * Pin updated packages in `ECOv003-L2T-STARS`, `JET3`, and `ECOv003-L3T-L4T-JET` with `HLS_CONCURRENCY_QUOTA` propagation
-  * Build the `linux/amd64` `ecostress-level-2-3-4` I&T container and verify `np.array_equal(..., equal_nan=True)` and `BuildID == "0700"` parity before ramping beyond `11x`
+* **Task 4.1–4.2 (`tests/test_viirs_query.py`, `tests/test_concurrency_and_downloads.py`, `tests/test_exceptions.py`):** All 66 Python tests passing.
+* **Task 4.3 (Wave 1 -> Wave 3 Coordination):**
+  * Commit and push `README.md` and this development plan update, then tag/release `VCD43NRT v1.7.0`.
+  * Complete post-`VCD43NRT` `harmonized-landsat-sentinel v2.6.0` `HLS2Connection.search()` wiring.
+  * Pin updated packages in `ECOv003-L2T-STARS`, `JET3`, and `ECOv003-L3T-L4T-JET` with `HLS_CONCURRENCY_QUOTA` propagation.
+  * Build the `linux/amd64` `ecostress-level-2-3-4` I&T container and verify `np.array_equal(..., equal_nan=True)` and `BuildID == "0700"` parity before ramping beyond `11x`.
 
 ---
 
 ## 4. Verification Checklist
 
-* **Native Rust Unit Tests:** `cargo test --locked --manifest-path rust/Cargo.toml` passes with a non-zero test count (no `running 0 tests`)
-* **Local `VCD43NRT` Suite:** `make test` and `make smoke-test` pass with `SKIP_EARTHDATA_LOGIN=true` inside the activated `VCD43NRT` environment
-* **Request Reduction Check:** Confirm a single `BRDF_parameters()` call over a 17-day window performs 1 range query and 1 batched download call instead of 17 sequential day/granule calls
-* **I&T Parity & Throttling:** Confirm reduced `429`/socket-stall retries and exact `BuildID 0700` output parity on pilot tiles before scaling toward `14–16x`
+* **Native Rust Unit Tests:** `cargo test --locked --manifest-path rust/Cargo.toml` — **5 passed**
+* **Local `VCD43NRT` Suite:** `make install` + `make test` — **66 passed** (Python 3.14.11)
+* **Git Sync:** `performance_improvements` at `f19eb8c` pushed to `origin`
+* **Remaining:** Commit `README.md` and development plan updates, tag `v1.7.0`, and run pilot I&T parity checks

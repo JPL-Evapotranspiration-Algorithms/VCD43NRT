@@ -1,84 +1,100 @@
-# Cross-Package Performance & LOM Scaling Plan (`v2.6.0`)
+# Multi-Package Performance, Concurrency & LOM Scaling Plan (`v2.6.0` / `v1.7.0`)
 
-**Primary Package:** `harmonized-landsat-sentinel` (`v2.6.0` baseline on `concurrency_fixes`)  
-**Downstream Consumers:** `ECOv003-L2T-STARS` (`ECOv003_DL`, `L2T_STARS`), `JET3`, `ECOv003-L3T-L4T-JET`, `VCD43NRT`, `GEOS5FP`  
-**Unified Runtime Container:** `ecostress-level-2-3-4` (`eco-level-2-3-4-application`, `linux/amd64`)  
+**Primary Ingestion Package:** `harmonized-landsat-sentinel` (`v2.6.0` baseline on `concurrency_fixes`)  
+**Target Packages:** `VCD43NRT`, `GEOS5FP`, `harmonized-landsat-sentinel`, `ECOv003-L2T-STARS`, `JET3`, `ECOv003-L3T-L4T-JET`, `ecostress-level-2-3-4`  
+**Runtime Platform:** `linux/amd64` container (`eco-level-2-3-4-application`)  
 **Author:** Gregory H. Halverson (NASA Jet Propulsion Laboratory)  
-**Date:** December 18, 2026 (updated December 22, 2026 for post-`VCD43NRT` `harmonized-landsat-sentinel` follow-up)
+**Updated:** December 22, 2026
 
 ---
 
-## 1. Objective & Mission-Agnostic Concurrency Model
+## 1. Objective & Invariants
 
-This plan tracks performance, CMR query behavior, endpoint configuration, and concurrency parameterization across the upstream/downstream processing stack while preserving strict **`BuildID 0700` output invariance**.
+Coordinate concurrency, CMR/Earthdata request pacing, caching, locking, dependency pins, and I/O staging across all ECOSTRESS Collection 3 packages so the fleet can scale safely from the `11x` baseline toward **`14–16x`** (~820–910 concurrent jobs) for **June 2027 Life-of-Mission (LOM)** completion while preserving:
 
-Instead of hardcoding account-specific or mission-specific quota tiers into package constants, `harmonized-landsat-sentinel` `v2.6.0` uses a single **mission-agnostic `concurrency_quota` parameter** (with optional environment fallback) paired with per-process thread pacing and cross-process slot leasing:
-
-1. **Conservative Default Baseline (`30`):** `DEFAULT_CONCURRENCY_QUOTA = 30` (env-backed by `HLS_CONCURRENCY_QUOTA`) keeps out-of-the-box behavior safe for standard accounts and unadjusted bursts to reduce `429` throttling.
-2. **Explicit Operator & Fleet Parameterization:** Operators and downstream pipelines pass `concurrency_quota=<N>` or set `HLS_CONCURRENCY_QUOTA=<N>` to match their approved account allowance and aggregate worker budget across `downloader`, `STARS`, and `JET` jobs.
-3. **External Quota Coordination:** Any increase above the default baseline is governed externally by CMR Operations / LP DAAC account allowances and verified by telemetry before ramping fleet concurrency toward the **14–16x** (~820–910 concurrent jobs) target needed for **June 2027 Life-of-Mission (LOM)** completion.
+* **Output invariance:** `np.array_equal(..., equal_nan=True)` and `BuildID == "0700"` metadata parity.
+* **Account-agnostic quotas:** No hardcoded account-specific quota constants inside library code; use explicit parameters and environment overrides.
+* **Safe shared-volume semantics:** Lock-free read/existence checks before locking, atomic temp-file writes + `os.replace()`, and stale-lease recovery.
 
 ---
 
-## 2. CMR Endpoints, Headers, Filtering & Caching Reference
+## 2. Package-by-Package Drop-In Requirements
 
-| Component | Identifier / Value | Notes |
-| :--- | :--- | :--- |
-| **Active CMR Query Endpoint** | `https://cmr.earthdata.nasa.gov/search/granules.umm_json` (`CMR_UMM_JSON_URL`) | Queried via HTTP `GET` with `CMR-Search-After` cursor pagination (`page_size=2000`). |
-| **Base CMR Search Endpoint** | `https://cmr.earthdata.nasa.gov/search` (`CMR_SEARCH_URL`) | Assigned to `HLS2Connection.URL`. |
-| **Reference Endpoints** | `CMR_GRANULES_JSON_URL`, `CMR_STAC_URL` | Retained in `constants.py` for compatibility; not used by the active UMM-JSON query path. |
-| **Default Client-Id** | `DEFAULT_CLIENT_ID = "hls-client"` | Configurable via `client_id` parameter; overrides mission-specific defaults. |
-| **Default Collections & Mapping** | `HLSL30.v2.0` (`C2021957657-LPCLOUD`), `HLSS30.v2.0` (`C2021957295-LPCLOUD`) | Mapped via `COLLECTION_CONCEPT_MAP`; `_resolve_concept_ids()` supports custom collections. |
-| **Query & Cache Key Inputs** | `(concept_ids, tile, start_temporal, end_temporal, granule_ids)` | Hashed into SHA-256 `.cmr_cache/<sha256>.json` entries with double-checked `_FileLock` and atomic `os.replace()`. |
-| **Transient Retry Policy** | `429`, `500`, `502`, `503`, `504` | Exponential backoff with jitter; pooled per-thread `requests.Session` via `_get_pooled_session()`. |
+### 2.1 `VCD43NRT` (Wave 1 — `v1.7.0` on `performance_improvements` / `f19eb8c`)
+
+* **Current status:** 17-day batched `[date_UTC - 16 days .. date_UTC]` search/registration and download consolidation, shared TTL CMR cache, `Client-Id` header, HDF5 validation/quarantine, per-granule locks, `download_threads` / `lock_timeout`, `GEOS5FP` `client_id` forwarding, and 66 Python + 5 Rust unit tests are verified on `performance_improvements` (`f19eb8c`).
+* **Required actions:**
+  * Commit `README.md` (with **Citing this Package** BibTeX for the package, Crystal Schaaf's BRDF/albedo paper, and LP DAAC V002 dataset DOIs) and the updated development plan, then cut/tag `v1.7.0`.
+  * Keep `_atomic_write_geotiff` staging and `SoftFileLock` promotion guards intact for overlapping 17-day windows.
+  * Keep `rasters` `v1.21.0` contracts in mind in tests and callers (strict `RasterGeometry` checks, no reliance on `Raster.origin` or `Raster.rescale` target-shape resizing).
+* **Acceptance criteria:** `cargo test --locked --manifest-path rust/Cargo.toml` (5 passed) and `make test` (66 passed); single `BRDF_parameters()` window issues 1 range search and 1 batched download.
+
+### 2.2 `GEOS5FP` (Wave 1 — `>=2.28.0`)
+
+* **Required actions:**
+  * Accept and propagate `client_id` cleanly where session/request attribution is supported.
+  * Perform lock-free existence and non-zero size checks before acquiring `.nc4` file locks.
+  * Keep per-instance raster/dataset caching bounded under worker reuse and avoid leaking open file descriptors across retries.
+* **Acceptance criteria:** Zero duplicate `.nc4` downloads under concurrent multi-worker tests; bounded RSS across repeated tile/date calls.
+
+### 2.3 `harmonized-landsat-sentinel` (Wave 1 — `v2.6.0` on `concurrency_fixes`)
+
+* **Required actions:**
+  * Expose `concurrency_quota` (env-backed by `HLS_CONCURRENCY_QUOTA`, default `30`) and `enable_cross_process_gate` on `HLS2Connection.__init__()`.
+  * Forward `collections`, `granule_ids=IDs`, `concurrency_quota`, and `enable_cross_process_gate` inside `HLS2Connection.search()`.
+  * Finalize and document the contention fallback policy for `_CrossProcessConcurrencyGate` (`.cmr_slots/` leases) and `_FileLock` (warning + jittered backoff vs. strict fail-fast).
+  * Add pass-through unit tests in `tests/test_concurrency_quota_param.py`, reconcile `README.md` / `docs/`, merge `concurrency_fixes`, and tag `v2.6.0`.
+* **Acceptance criteria:** SHA-256 `.cmr_cache/` hits across overlapping queries; `Client-Id` sent on UMM-JSON requests; pass-through tests green.
+
+### 2.4 `ECOv003-L2T-STARS` (Wave 2)
+
+* **Required actions:**
+  * Pin `harmonized-landsat-sentinel>=2.6.0`, `VCD43NRT>=1.7.0`, and `GEOS5FP>=2.28.0`.
+  * Propagate `concurrency_quota` and `HLS_CONCURRENCY_QUOTA` from scheduler/job configs into `ECOv003_DL` and `L2T_STARS` so aggregate in-flight slots across `downloader`, `STARS`, and `JET` stay within approved CMR/LP DAAC limits.
+  * Preserve cgroup-aware `rayon` thread sizing and stage intermediate outputs on local scratch before moving final granules.
+* **Acceptance criteria:** No `429` storm regressions at `11x`; clean scratch cleanup on worker failure.
+
+### 2.5 `JET3` (Wave 2)
+
+* **Required actions:**
+  * Memoize repeated `GEOS5FP_connection` warps within a single `JET(...)` invocation so redundant re-wrapping and metadata lookups do not repeat per band/variable.
+  * Preserve `client_id` and cache-directory settings on memoized connections.
+* **Acceptance criteria:** Identical `JET` outputs with reduced connection/warp call counts in profiling.
+
+### 2.6 `ECOv003-L3T-L4T-JET` (Wave 2)
+
+* **Required actions:**
+  * Pin `harmonized-landsat-sentinel>=2.6.0`, `VCD43NRT>=1.7.0`, and `GEOS5FP>=2.28.0` (and aligned `JET3`).
+  * Reuse opened archive/dataset handles across layers where safe.
+  * Skip log-only distribution scans when disabled, and parallelize independent product writers.
+* **Acceptance criteria:** Lower wall-clock per tile with zero missing or partial output layers.
+
+### 2.7 `ecostress-level-2-3-4` (Wave 3 — Container & I&T Gate)
+
+* **Required actions:**
+  * Build the `linux/amd64` container with published `harmonized-landsat-sentinel>=2.6.0`, `GEOS5FP>=2.28.0`, `VCD43NRT>=1.7.0`, and updated Wave 2 PGE releases.
+  * Mount a shared, writable cache/slot volume (or explicitly isolate per-job if cross-node locking is unsupported on the filesystem) and verify `HLS_CONCURRENCY_QUOTA` + `Client-Id` in container logs.
+  * Run pilot-tile parity checks (`np.array_equal(..., equal_nan=True)` and `BuildID == "0700"`) and monitor `429`/socket-retry rates at `11x` before ramping to `14–16x`.
+* **Acceptance criteria:** Exact parity on pilot tiles; no stale-slot deadlocks or `429` saturation during ramp.
 
 ---
 
-## 3. Parameterization Inventory (`harmonized-landsat-sentinel` `v2.6.0`)
+## 3. Shared Parameter & Reference Table
 
-| Parameter / Env Var | Default | Scope | Purpose |
+| Setting | Default | Scope | Notes |
 | :--- | :---: | :--- | :--- |
-| `concurrency_quota` / `HLS_CONCURRENCY_QUOTA` | `30` | Cross-process (shared cache dir) | Bounds aggregate in-flight CMR slots via `<cache_directory>/.cmr_slots/slot_NNN.lease`. |
-| `enable_cross_process_gate` | `True` | `HLS_CMR_query()` | Enables/disables file-slot lease gating across OS processes. |
-| `semaphore` / `HLS_MAX_CONCURRENT_REQUESTS` | `8` | In-process threads | Local `threading.Semaphore` cap per Python process. |
-| `HLS_CROSS_PROCESS_GATE_TIMEOUT_SECONDS` | `30.0` | Cross-process gate | Max wait before warning and applying jittered backoff. |
-| `HLS_CROSS_PROCESS_SLOT_TTL_SECONDS` | `120.0` | Cross-process gate | Stale `.lease` eviction age after crashed workers. |
-| `HLS_SESSION_POOL_SIZE` | `16` | Per-thread HTTP pool | Connection pool size on reused `requests.Session` adapters. |
-| `collections` | `None` (defaults to `COLLECTIONS`) | Query & cache key | Filters CMR queries by collection names/concept IDs. |
-| `granule_ids` | `None` | Query & cache key | Filters CMR queries by granule IDs (`readable_granule_name[]`). |
-| `client_id` / `DEFAULT_CLIENT_ID` | `"hls-client"` | Request header | Sets CMR `Client-Id` header. |
-| `retries` / `cache_directory` / `cache_ttl_seconds` | `3` / `None` / `86400` | Query & cache | Retry budget, shared cache path, and TTL in seconds. |
+| `HLS_CONCURRENCY_QUOTA` / `concurrency_quota` | `30` | Fleet / cross-process | Lease cap via `<cache_dir>/.cmr_slots/slot_NNN.lease`. |
+| `HLS_MAX_CONCURRENT_REQUESTS` / `semaphore` | `8` | Per-process | Local `threading.Semaphore` bound. |
+| `HLS_CROSS_PROCESS_GATE_TIMEOUT_SECONDS` | `30.0` | Cross-process gate | Wait threshold before warning + jittered backoff. |
+| `HLS_CROSS_PROCESS_SLOT_TTL_SECONDS` | `120.0` | Cross-process gate | Stale lease eviction age after crashed workers. |
+| `HLS_SESSION_POOL_SIZE` | `16` | Per-thread HTTP | Pooled `requests.Session` adapter size. |
+| `Client-Id` | Package-specific | HTTP header | CMR attribution (`VCD43NRT` / `harmonized-landsat-sentinel`). |
 
 ---
 
-## 4. Current Status & Pending Updates for `harmonized-landsat-sentinel` (Post-`VCD43NRT`)
+## 4. Release Sequence & Rollback Guardrails
 
-`VCD43NRT` and `harmonized-landsat-sentinel` can be updated independently in code, so `harmonized-landsat-sentinel` does not block `VCD43NRT` batching/caching work; however, once `VCD43NRT` completes its Wave 1 updates, the following `harmonized-landsat-sentinel` items remain before cutting the final `v2.6.0` release for the I&T container:
-
-* **Completed in `v2.6.0` (on `concurrency_fixes`):**
-  * Replaced mission-specific quota constants with `DEFAULT_CONCURRENCY_QUOTA` and `HLS_CONCURRENCY_QUOTA`.
-  * Added `_CrossProcessConcurrencyGate` with `.cmr_slots/` lease files, stale-slot eviction, and jittered backoff.
-  * Added `COLLECTION_CONCEPT_MAP`, `collections`, and `granule_ids` filtering with SHA-256 cache-key inclusion.
-  * Added per-thread pooled `requests.Session` reuse (`_get_pooled_session()`) and hardened `_FileLock` (`strict` timeout option + `O_EXCL` fallback).
-  * Bumped `pyproject.toml` and `CITATION.cff` to `2.6.0`; added `tests/test_concurrency_quota_param.py` and `docs/concurrency-quota.md`.
-* **Pending follow-up updates after `VCD43NRT` completes:**
-  * **Connection API wiring:** Expose `concurrency_quota` and `enable_cross_process_gate` on `HLS2Connection.__init__()` and forward `collections`, `granule_ids=IDs`, `concurrency_quota`, and `enable_cross_process_gate` inside `HLS2Connection.search()`.
-  * **Contention policy decision:** Confirm whether `_CrossProcessConcurrencyGate` timeout fallback and `_FileLock` contention remain warning-plus-jittered-backoff or add a strict fail-fast mode under extreme contention.
-  * **Cross-package alignment & docs:** Reconcile `README.md` / `docs/` known-issues notes with the final `VCD43NRT` (`Client-Id`, shared cache TTL, and thread-cap) conventions, add pass-through tests in `tests/test_concurrency_quota_param.py`, merge `concurrency_fixes`, and tag `v2.6.0`.
-
----
-
-## 5. Cross-Package Wave Plan
-
-### Wave 1: Ingestion & Ancillary Libraries
-1. **`VCD43NRT` (`v1.6.0` → next release):** Batch 17-day `[date_UTC - 16 days .. date_UTC]` CMR queries and downloads in `BRDF_parameters()`, add shared TTL CMR caching + `Client-Id` + download thread cap, validate cached `.h5` files with per-granule locking, and forward `client_id` to `GEOS5FP`.
-2. **`GEOS5FP` (`v2.28.0`):** Keep lock-free existence/non-zero checks before acquiring `.nc4` locks, and verify per-instance raster/dataset caching stays bounded under worker reuse.
-3. **`harmonized-landsat-sentinel` (`v2.6.0` post-`VCD43NRT` follow-up):** Wire `HLS2Connection.__init__()` and `search()` pass-throughs (`collections`, `IDs`, `concurrency_quota`, `enable_cross_process_gate`), add pass-through tests, finalize contention fallback policy, merge `concurrency_fixes`, and tag `v2.6.0`.
-
-### Wave 2: Science Engine & PGEs
-4. **`ECOv003-L2T-STARS`:** Pin `harmonized-landsat-sentinel>=2.6.0` and updated `VCD43NRT`, propagate `concurrency_quota` / `HLS_CONCURRENCY_QUOTA` from fleet schedulers, keep cgroup-aware `rayon` thread sizing, and stage on local scratch before moving final granules.
-5. **`JET3`:** Memoize repeated `GEOS5FP_connection` warps within a single `JET(...)` call.
-6. **`ECOv003-L3T-L4T-JET`:** Pin updated upstream packages, reuse opened archive handles, skip log-only distribution scans when disabled, and parallelize independent product writers.
-
-### Wave 3: Runtime Container & Verification
-7. **`ecostress-level-2-3-4`:** Rebuild `linux/amd64` image with `harmonized-landsat-sentinel>=2.6.0`, `GEOS5FP>=2.28.0`, and updated `VCD43NRT` + PGE releases; verify `np.array_equal(..., equal_nan=True)` and `BuildID == "0700"` metadata parity before ramping from `11x` baseline to `14–16x`.
+1. **Publish Wave 1 artifacts:** `VCD43NRT v1.7.0` -> `harmonized-landsat-sentinel v2.6.0` (with `GEOS5FP>=2.28.0` verified).
+2. **Update Wave 2 PGEs:** `JET3` -> `ECOv003-L2T-STARS` & `ECOv003-L3T-L4T-JET` pins and quota wiring.
+3. **Container I&T & staged ramp:** `ecostress-level-2-3-4` (`linux/amd64`) -> parity check -> `11x` soak -> `14–16x` ramp.
+4. **Rollback trigger:** Any `BuildID != "0700"`, array mismatch under `equal_nan=True`, or sustained `429`/lock-timeout spike reverts `HLS_CONCURRENCY_QUOTA` and holds the affected package pin.
