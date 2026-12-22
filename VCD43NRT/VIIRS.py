@@ -2,6 +2,7 @@ import logging
 import os
 import shutil
 import tempfile
+from contextlib import ExitStack
 from datetime import date
 from os.path import abspath, expanduser, join
 from pathlib import Path
@@ -11,9 +12,10 @@ import earthaccess
 import h5py
 import pandas as pd
 from dateutil import parser
+from filelock import SoftFileLock
 from rasters import Point, Polygon, RasterGeometry
 
-from .constants import RETRIES, WORKING_DIRECTORY
+from .constants import DEFAULT_CLIENT_ID, RETRIES, WORKING_DIRECTORY
 from .exceptions import (
     AuxiliaryDownloadFailed,
     BRDFRetrievalFailed,
@@ -22,6 +24,7 @@ from .exceptions import (
     VCD43NRTError,
     VIIRSUnavailableError,
 )
+from .VIIRS_granule import VIIRSGranule
 from .VIIRS_missions import (
     DEFAULT_MISSION,
     VIIRS_MISSIONS,
@@ -31,7 +34,6 @@ from .VIIRS_missions import (
     normalize_mission_priority,
 )
 from .VIIRS_query import VIIRS_CMR_query
-from .VIIRS_granule import VIIRSGranule
 
 try:
     from .login import login
@@ -57,6 +59,8 @@ class VIIRS:
     DEFAULT_PRODUCTS_DIRECTORY = "VIIRS_products"
     DEFAULT_MOSAIC_DIRECTORY = "VIIRS_mosaics"
     DEFAULT_RESAMPLING = "nearest"
+    DEFAULT_DOWNLOAD_THREADS = 2
+    DEFAULT_LOCK_TIMEOUT = 300.0
 
     PRODUCT_SHORT_NAME = "VIIRS"
     DEFAULT_MISSION = DEFAULT_MISSION
@@ -72,6 +76,9 @@ class VIIRS:
         mission_priority: Optional[Sequence[str]] = None,
         fallback_mode: bool = False,
         resampling: str = None,
+        client_id: str = DEFAULT_CLIENT_ID,
+        download_threads: int = DEFAULT_DOWNLOAD_THREADS,
+        lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
     ):
         if resampling is None:
             resampling = self.DEFAULT_RESAMPLING
@@ -87,6 +94,9 @@ class VIIRS:
             mission=self.mission,
             fallback_mode=self.fallback_mode,
         )
+        self.client_id = client_id
+        self.download_threads = max(1, int(download_threads))
+        self.lock_timeout = float(lock_timeout)
         self._granules = pd.DataFrame(columns=["date_UTC", "tile", "mission", "granule"])
 
         if working_directory is None:
@@ -135,6 +145,25 @@ class VIIRS:
 
         return join(self.download_directory, mission_cfg.short_name, f"{date_utc:%Y.%m.%d}", filename)
 
+    def _quarantine_corrupt_file(self, filepath: Path) -> None:
+        quarantine_dir = Path(self.download_directory) / ".quarantine"
+        quarantine_dir.mkdir(parents=True, exist_ok=True)
+        dest = quarantine_dir / f"{os.getpid()}_{filepath.name}"
+        try:
+            os.replace(filepath, dest)
+        except OSError:
+            filepath.unlink(missing_ok=True)
+
+    def _call_earthaccess_download(
+        self,
+        granules: List[earthaccess.search.DataGranule],
+        local_path: str,
+    ):
+        try:
+            return earthaccess.download(granules, local_path=local_path, threads=self.download_threads)
+        except TypeError:
+            return earthaccess.download(granules, local_path=local_path)
+
     def _search_for_mission(
         self,
         mission: str,
@@ -149,6 +178,8 @@ class VIIRS:
             mission=mission,
             target_geometry=geometry,
             tile=tile,
+            client_id=self.client_id,
+            cache_dir=self.working_directory,
         )
 
     def _search_with_fallback(
@@ -218,74 +249,102 @@ class VIIRS:
         self._granules = combined.drop_duplicates(subset=["date_UTC", "tile"], keep="first").drop(columns=["priority"])
 
     def download_granules(self, granules: List[earthaccess.search.DataGranule]) -> List[str]:
-        granules_to_download = []
-        output_paths = []
-        for granule in granules:
-            output_file_path = self._download_output_path(granule)
-            if Path(output_file_path).exists():
-                output_paths.append(output_file_path)
-            else:
-                granules_to_download.append(granule)
+        if len(granules) == 0:
+            return []
 
-        if len(granules_to_download) == 0:
-            logger.info("All VIIRS granules have already been downloaded")
-            return output_paths
+        output_paths: List[str] = []
+        locked_targets: List[Tuple[earthaccess.search.DataGranule, Path]] = []
 
-        temporary_parent_directory = join(self.download_directory, "tmp")
-        os.makedirs(temporary_parent_directory, exist_ok=True)
-        temporary_download_directory = tempfile.mkdtemp(dir=temporary_parent_directory)
+        with ExitStack() as stack:
+            for granule in granules:
+                output_path = Path(self._download_output_path(granule))
+                lock_path = Path(f"{output_path}.lock")
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                stack.enter_context(SoftFileLock(str(lock_path), timeout=self.lock_timeout))
 
-        try:
-            last_download_exception = None
-            for _ in range(0, RETRIES):
-                download_exception = None
-                downloaded_granules = []
+                if output_path.exists():
+                    try:
+                        _validate_hdf5_file(output_path)
+                        output_paths.append(str(output_path))
+                        continue
+                    except Exception as exc:
+                        logger.warning(f"Quarantining invalid cached HDF5 file {output_path}: {exc}")
+                        self._quarantine_corrupt_file(output_path)
 
-                try:
-                    file_paths = earthaccess.download(granules_to_download, local_path=temporary_download_directory)
-                except Exception as exc:
-                    download_exception = exc
-                    file_paths = []
+                locked_targets.append((granule, output_path))
 
-                if download_exception is None:
-                    for granule, download_file_path in zip(granules_to_download, file_paths):
-                        if isinstance(download_file_path, Exception):
-                            if download_exception is None:
-                                download_exception = download_file_path
-                            continue
+            if len(locked_targets) == 0:
+                logger.info("All VIIRS granules have already been downloaded and validated")
+                return output_paths
 
-                        download_file_path = Path(download_file_path)
-                        try:
-                            _validate_hdf5_file(download_file_path)
-                        except Exception as validation_error:
-                            download_file_path.unlink(missing_ok=True)
-                            if download_exception is None:
-                                download_exception = validation_error
-                            continue
+            granules_to_download = [granule for granule, _ in locked_targets]
+            targets_by_filename = {
+                self._granule_filename(granule): output_path for granule, output_path in locked_targets
+            }
 
-                        output_file_path = self._download_output_path(granule)
-                        Path(output_file_path).parent.mkdir(parents=True, exist_ok=True)
-                        os.replace(download_file_path, output_file_path)
+            temporary_parent_directory = join(self.download_directory, "tmp")
+            os.makedirs(temporary_parent_directory, exist_ok=True)
+            temporary_download_directory = tempfile.mkdtemp(dir=temporary_parent_directory)
 
-                        output_paths.append(output_file_path)
-                        downloaded_granules.append(granule)
+            try:
+                last_download_exception = None
+                for _ in range(0, RETRIES):
+                    download_exception = None
+                    downloaded_granules = []
 
-                if download_exception is not None:
-                    last_download_exception = download_exception
-                    for granule in downloaded_granules:
-                        granules_to_download.remove(granule)
-                    logger.warning("Encountered an exception while downloading VIIRS files:", exc_info=download_exception)
-                    logger.info(f"Retrying the VIIRS download with the remaining {len(granules_to_download)} granules.")
-                else:
-                    granules_to_download = []
-                    break
+                    try:
+                        file_paths = self._call_earthaccess_download(
+                            granules_to_download,
+                            local_path=temporary_download_directory,
+                        )
+                    except Exception as exc:
+                        download_exception = exc
+                        file_paths = []
 
-            if len(granules_to_download) > 0:
-                raise DownloadFailed(
-                    f"Error when downloading VIIRS files: {last_download_exception}"
-                ) from last_download_exception
-        finally:
-            shutil.rmtree(temporary_download_directory, ignore_errors=True)
+                    if download_exception is None:
+                        for granule, download_file_path in zip(granules_to_download, file_paths):
+                            if isinstance(download_file_path, Exception):
+                                if download_exception is None:
+                                    download_exception = download_file_path
+                                continue
+
+                            staged_path = Path(download_file_path)
+                            try:
+                                _validate_hdf5_file(staged_path)
+                            except Exception as validation_error:
+                                self._quarantine_corrupt_file(staged_path)
+                                if download_exception is None:
+                                    download_exception = validation_error
+                                continue
+
+                            output_path = targets_by_filename[self._granule_filename(granule)]
+                            output_path.parent.mkdir(parents=True, exist_ok=True)
+                            os.replace(staged_path, output_path)
+
+                            output_paths.append(str(output_path))
+                            downloaded_granules.append(granule)
+
+                    if download_exception is not None:
+                        last_download_exception = download_exception
+                        for granule in downloaded_granules:
+                            granules_to_download.remove(granule)
+                        logger.warning(
+                            "Encountered an exception while downloading VIIRS files:",
+                            exc_info=download_exception,
+                        )
+                        logger.info(
+                            f"Retrying the VIIRS download with the remaining {len(granules_to_download)} granules."
+                        )
+                    else:
+                        granules_to_download = []
+                        break
+
+                if len(granules_to_download) > 0:
+                    raise DownloadFailed(
+                        f"Error when downloading VIIRS files: {last_download_exception}"
+                    ) from last_download_exception
+            finally:
+                shutil.rmtree(temporary_download_directory, ignore_errors=True)
 
         return output_paths
 

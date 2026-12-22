@@ -1,3 +1,6 @@
+import importlib
+import threading
+import time
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -6,12 +9,11 @@ import h5py
 import numpy as np
 import pytest
 
-import importlib
+from VCD43NRT.BRDF import bidirectional_reflectance
+from VCD43NRT.exceptions import DownloadFailed
 
 proc_mod = importlib.import_module("VCD43NRT.VCD43NRT")
 viirs_mod = importlib.import_module("VCD43NRT.VIIRS")
-from VCD43NRT.BRDF import bidirectional_reflectance
-from VCD43NRT.exceptions import DownloadFailed
 
 
 class FakeGranuleRecord:
@@ -27,6 +29,12 @@ class FakeGranuleRecord:
         raise KeyError(key)
 
 
+def _write_valid_hdf5(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "w") as handle:
+        handle.create_dataset("ok", data=np.array([1, 2, 3]))
+
+
 def test_download_granules_validates_hdf5_and_retries(tmp_path, monkeypatch):
     monkeypatch.setattr(viirs_mod, "login", lambda: object())
     monkeypatch.setattr(viirs_mod, "RETRIES", 2)
@@ -36,28 +44,102 @@ def test_download_granules_validates_hdf5_and_retries(tmp_path, monkeypatch):
     granule = FakeGranuleRecord(fname)
 
     attempts = {"count": 0}
+    seen_threads = []
 
-    def fake_download(granules, local_path):
+    def fake_download(granules, local_path, threads=None):
         attempts["count"] += 1
+        seen_threads.append(threads)
         target = Path(local_path) / fname
         if attempts["count"] == 1:
-            # First attempt writes corrupt non-HDF5 bytes
             target.write_bytes(b"not-an-hdf5-file")
         else:
-            # Second attempt writes a valid HDF5 file
-            with h5py.File(target, "w") as handle:
-                handle.create_dataset("ok", data=np.array([1, 2, 3]))
+            _write_valid_hdf5(target)
         return [str(target)]
 
     monkeypatch.setattr(viirs_mod.earthaccess, "download", fake_download)
 
     paths = client.download_granules([granule])
     assert attempts["count"] == 2
+    assert seen_threads == [client.download_threads, client.download_threads]
     assert len(paths) == 1
     assert Path(paths[0]).exists()
-    # Temporary staging directory should be cleaned up
+    quarantine_files = list((Path(client.download_directory) / ".quarantine").glob("*"))
+    assert len(quarantine_files) == 1
     tmp_root = Path(client.download_directory) / "tmp"
     assert list(tmp_root.iterdir()) == []
+
+
+def test_download_granules_quarantines_corrupt_cached_hdf5(tmp_path, monkeypatch):
+    monkeypatch.setattr(viirs_mod, "login", lambda: object())
+
+    client = viirs_mod.VIIRS(working_directory=str(tmp_path))
+    fname = "VNP09GA.A2024304.h08v05.002.2024305000000.h5"
+    granule = FakeGranuleRecord(fname)
+
+    cached_path = Path(client._download_output_path(granule))
+    cached_path.parent.mkdir(parents=True, exist_ok=True)
+    cached_path.write_bytes(b"truncated-hdf5")
+
+    calls = {"count": 0}
+
+    def fake_download(granules, local_path, threads=None):
+        calls["count"] += 1
+        target = Path(local_path) / fname
+        _write_valid_hdf5(target)
+        return [str(target)]
+
+    monkeypatch.setattr(viirs_mod.earthaccess, "download", fake_download)
+
+    paths = client.download_granules([granule])
+    assert calls["count"] == 1
+    assert paths == [str(cached_path)]
+    assert len(list((Path(client.download_directory) / ".quarantine").glob("*"))) == 1
+
+
+def test_download_granules_deduplicates_concurrent_workers_with_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(viirs_mod, "login", lambda: object())
+
+    fname = "VNP09GA.A2024304.h08v05.002.2024305000000.h5"
+    granule = FakeGranuleRecord(fname)
+
+    download_calls = {"count": 0}
+    call_lock = threading.Lock()
+
+    def fake_download(granules, local_path, threads=None):
+        with call_lock:
+            download_calls["count"] += 1
+        time.sleep(0.05)
+        target = Path(local_path) / fname
+        _write_valid_hdf5(target)
+        return [str(target)]
+
+    monkeypatch.setattr(viirs_mod.earthaccess, "download", fake_download)
+
+    results = []
+    errors = []
+    results_lock = threading.Lock()
+
+    def worker():
+        try:
+            client = viirs_mod.VIIRS(working_directory=str(tmp_path), download_threads=1)
+            paths = client.download_granules([granule])
+            with results_lock:
+                results.append(paths)
+        except Exception as exc:
+            with results_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not errors
+    assert len(results) == 4
+    assert download_calls["count"] == 1
+    expected_path = viirs_mod.VIIRS(working_directory=str(tmp_path))._download_output_path(granule)
+    assert all(paths == [expected_path] for paths in results)
 
 
 def test_download_granules_cleans_up_nonempty_temp_dir_on_failure(tmp_path, monkeypatch):
@@ -68,7 +150,7 @@ def test_download_granules_cleans_up_nonempty_temp_dir_on_failure(tmp_path, monk
     fname = "VNP09GA.A2024304.h08v05.002.2024305000000.h5"
     granule = FakeGranuleRecord(fname)
 
-    def fake_download(granules, local_path):
+    def fake_download(granules, local_path, threads=None):
         leftover = Path(local_path) / "partial.tmp"
         leftover.write_bytes(b"partial")
         return [RuntimeError("connection reset")]
@@ -175,7 +257,6 @@ def test_vcd43nrt_stages_atomically_in_temp_directory(tmp_path, monkeypatch):
     assert granule.complete is True
     assert len(seen_temp_dirs) > 0
     assert all(".tmp" in d for d in seen_temp_dirs)
-    # Temp parent directories should be cleaned up after promotion
     products_dir = Path(processor.VCD43NRT_directory)
     names = sorted(p.name for p in products_dir.iterdir())
     assert processor.granule_ID(target_date, tile) in names
