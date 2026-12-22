@@ -579,11 +579,7 @@ mod tests {
         let singular = [[0.0; 3]; 3];
         assert!(inverse_3x3(singular).is_none());
 
-        let non_finite = [
-            [f64::NAN, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-        ];
+        let non_finite = [[f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         assert!(inverse_3x3(non_finite).is_none());
     }
 
