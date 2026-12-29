@@ -1,15 +1,39 @@
 #!/usr/bin/env fish
-# Apply v1.7.0 hardening helpers and test stubs, then run Rust + Python tests.
+# Apply v1.7.0 hardening helpers and test stubs from a self-contained zip bundle.
 # Usage:
-#   fish scripts/apply_code_fixes.fish --dry-run
-#   fish scripts/apply_code_fixes.fish
+#   fish scripts/apply_code_fixes.fish --zip /path/to/bundle.zip --dry-run
+#   VCD43NRT_FIXES_ZIP=/path/to/bundle.zip fish scripts/apply_code_fixes.fish
 
 set -l dry_run 0
-if contains -- --dry-run $argv
-    set dry_run 1
+set -l zip_path ""
+if set -q VCD43NRT_FIXES_ZIP
+    set zip_path "$VCD43NRT_FIXES_ZIP"
 end
 
-set -l zip_path "$HOME/Downloads/VCD43NRT-v1.7.0-code-fixes-v5.zip"
+set -l i 1
+while test $i -le (count $argv)
+    switch $argv[$i]
+        case --dry-run
+            set dry_run 1
+        case --zip
+            set i (math $i + 1)
+            if test $i -le (count $argv)
+                set zip_path $argv[$i]
+            end
+    end
+    set i (math $i + 1)
+end
+
+if test -z "$zip_path"
+    echo "Error: specify --zip <path> or set VCD43NRT_FIXES_ZIP (external ~/Downloads defaults are no longer assumed)." >&2
+    exit 2
+end
+
+if not test -f "$zip_path"
+    echo "Error: zip bundle not found: $zip_path" >&2
+    exit 1
+end
+
 set -l tmp_dir (mktemp -d)
 or exit 1
 
@@ -20,7 +44,7 @@ or begin
 end
 
 if test $dry_run -eq 1
-    echo "[dry-run] would copy VCD43NRT/_v1_7_0_hardening.py and tests/test_cache_and_concurrency_stubs.py"
+    echo "[dry-run] would copy VCD43NRT/_v1_7_0_hardening.py and tests/test_cache_and_concurrency_stubs.py from $zip_path"
     rm -rf "$tmp_dir"
     exit 0
 end

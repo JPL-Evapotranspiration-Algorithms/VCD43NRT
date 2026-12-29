@@ -16,6 +16,7 @@ from filelock import SoftFileLock
 from rasters import Point, Polygon, RasterGeometry
 
 from .constants import DEFAULT_CLIENT_ID, RETRIES, WORKING_DIRECTORY
+from ._v1_7_0_hardening import classify_download_error, validate_and_promote_granule
 from .exceptions import (
     AuxiliaryDownloadFailed,
     BRDFRetrievalFailed,
@@ -328,8 +329,10 @@ class VIIRS:
                         last_download_exception = download_exception
                         for granule in downloaded_granules:
                             granules_to_download.remove(granule)
+                        err_kind = classify_download_error(download_exception)
                         logger.warning(
-                            "Encountered an exception while downloading VIIRS files:",
+                            "Encountered [%s] while downloading VIIRS files:",
+                            err_kind,
                             exc_info=download_exception,
                         )
                         logger.info(
