@@ -143,8 +143,7 @@ docker-remove:
 # --- Repo Utilities ---
 
 repomix:
-	npx repomix -o $(PACKAGE_NAME)-repomix.xml --ignore "**/*.lock,**/*.md,**/*.txt,*-repomix*.xml" --copy
-
+	npx repomix -o $(PACKAGE_NAME)-repomix.xml --include "README.md" --ignore "**/*.lock,**/*.txt,*-repomix*.xml" --copy
 generate-history:
 	fish -c ' \
 		git fetch --tags --quiet; \

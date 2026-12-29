@@ -40,6 +40,7 @@ import warnings
 from datetime import date, datetime, timedelta, timezone
 from glob import glob
 from os.path import abspath, basename, dirname, exists, expanduser, join, splitext
+from pathlib import Path
 from typing import List, Optional, Sequence, Union
 
 import colored_logging as cl
@@ -64,6 +65,7 @@ if __package__:
             "Build it in editable mode with 'make rust-build' (or 'maturin develop --manifest-path rust/Cargo.toml'), "
             "or install a prebuilt wheel matching your Python version and platform."
         ) from exc
+    from ._v1_7_0_hardening import open_validated_raster
     from .BRDF import bidirectional_reflectance
     from .constants import DEFAULT_CLIENT_ID
     from .exceptions import (
@@ -76,14 +78,16 @@ if __package__:
     )
     from .VIIRS import VIIRS
     from .VIIRS_granule import ALBEDO_COLORMAP, NDVI_COLORMAP, _atomic_write_geotiff
-    from .VIIRS_missions import normalize_mission
+    from .VIIRS_missions import normalize_mission, normalize_mission_priority
     from .VIIRSDownloader import VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI
     from .VJ109GA import VJ109GA
+    from .VJ209GA import VJ209GA
     from .VNP09GA import VNP09GA
     from .VNP09GA_granule import VNP09GAGranule
     from .version import __version__ as version
 else:  # pragma: no cover - direct script execution fallback
     from _brdf_rust import nrt_brdf_all
+    from _v1_7_0_hardening import open_validated_raster
     from BRDF import bidirectional_reflectance
     from constants import DEFAULT_CLIENT_ID
     from exceptions import (
@@ -96,9 +100,10 @@ else:  # pragma: no cover - direct script execution fallback
     )
     from VIIRS import VIIRS
     from VIIRS_granule import ALBEDO_COLORMAP, NDVI_COLORMAP, _atomic_write_geotiff
-    from VIIRS_missions import normalize_mission
+    from VIIRS_missions import normalize_mission, normalize_mission_priority
     from VIIRSDownloader import VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI
     from VJ109GA import VJ109GA
+    from VJ209GA import VJ209GA
     from VNP09GA import VNP09GA
     from VNP09GA_granule import VNP09GAGranule
     from version import __version__ as version
@@ -373,13 +378,27 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
         if VCD43NRT_staging_directory is None:
             VCD43NRT_staging_directory = join(working_directory, "VCD43NRT_staging")
 
-        product_class = VJ109GA if normalize_mission(mission) == "JPSS1" else VNP09GA
+        normalized_mission = normalize_mission(mission)
+        normalized_priority = normalize_mission_priority(
+            mission_priority=mission_priority,
+            mission=normalized_mission,
+            fallback_mode=bool(fallback_mode),
+        )
+        primary_mission = normalized_priority[0] if fallback_mode else normalized_mission
+        client_map = {
+            "SNPP": VNP09GA,
+            "JPSS1": VJ109GA,
+            "JPSS2": VJ209GA,
+        }
+        product_class = client_map[primary_mission]
 
         if VNP09GA_directory is None:
-            VNP09GA_directory = join(
-                working_directory,
-                VJ109GA.DEFAULT_PRODUCTS_DIRECTORY if product_class is VJ109GA else self.DEFAULT_VNP09GA_DIRECTORY,
+            default_products_dir = getattr(
+                product_class,
+                "DEFAULT_PRODUCTS_DIRECTORY",
+                self.DEFAULT_VNP09GA_DIRECTORY,
             )
+            VNP09GA_directory = join(working_directory, default_products_dir)
 
         VNP09GA_directory = abspath(expanduser(VNP09GA_directory))
 
@@ -918,7 +937,12 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
             date_UTC = parser.parse(date_UTC).date()
 
         if filename is not None and exists(filename):
-            return Raster.open(filename, cmap=ALBEDO_COLORMAP)
+            cached = open_validated_raster(
+                Path(filename),
+                open_fn=lambda p: Raster.open(str(p), cmap=ALBEDO_COLORMAP),
+            )
+            if cached is not None:
+                return cached
 
         tiles = sorted(find_modland_tiles(geometry.boundary_latlon.geometry))
 
@@ -964,7 +988,12 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
             date_UTC = parser.parse(date_UTC).date()
 
         if filename is not None and exists(filename):
-            return Raster.open(filename, cmap=NDVI_COLORMAP)
+            cached = open_validated_raster(
+                Path(filename),
+                open_fn=lambda p: Raster.open(str(p), cmap=NDVI_COLORMAP),
+            )
+            if cached is not None:
+                return cached
 
         if resampling is None:
             resampling = self.vnp09ga.resampling

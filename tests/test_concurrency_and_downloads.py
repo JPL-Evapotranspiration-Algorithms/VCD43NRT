@@ -1,4 +1,5 @@
 import importlib
+import logging
 import threading
 import time
 from datetime import date, timedelta
@@ -143,7 +144,7 @@ def test_download_granules_deduplicates_concurrent_workers_with_lock(tmp_path, m
     assert all(paths == [expected_path] for paths in results)
 
 
-def test_download_granules_cleans_up_nonempty_temp_dir_on_failure(tmp_path, monkeypatch):
+def test_download_granules_cleans_up_nonempty_temp_dir_on_failure(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(viirs_mod, "login", lambda: object())
     monkeypatch.setattr(viirs_mod, "RETRIES", 1)
 
@@ -154,15 +155,50 @@ def test_download_granules_cleans_up_nonempty_temp_dir_on_failure(tmp_path, monk
     def fake_download(granules, local_path, threads=None):
         leftover = Path(local_path) / "partial.tmp"
         leftover.write_bytes(b"partial")
-        return [RuntimeError("connection reset")]
+        return [TimeoutError("read timed out")]
 
     monkeypatch.setattr(viirs_mod.earthaccess, "download", fake_download)
 
-    with pytest.raises(DownloadFailed, match="connection reset"):
-        client.download_granules([granule])
+    with caplog.at_level(logging.WARNING, logger=viirs_mod.__name__):
+        with pytest.raises(DownloadFailed, match="read timed out"):
+            client.download_granules([granule])
 
+    assert "socket_timeout" in caplog.text
     tmp_root = Path(client.download_directory) / "tmp"
     assert list(tmp_root.iterdir()) == []
+
+
+def test_call_earthaccess_download_timeout_and_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(viirs_mod, "login", lambda: object())
+    client = viirs_mod.VIIRS(working_directory=str(tmp_path), download_timeout=15.0)
+    fname = "VNP09GA.A2024304.h08v05.002.2024305000000.h5"
+    granule = FakeGranuleRecord(fname)
+
+    calls = []
+
+    def legacy_download(granules, local_path, threads=None):
+        calls.append({"threads": threads})
+        target = Path(local_path) / fname
+        _write_valid_hdf5(target)
+        return [str(target)]
+
+    monkeypatch.setattr(viirs_mod.earthaccess, "download", legacy_download)
+    result = client._call_earthaccess_download([granule], local_path=str(tmp_path))
+    assert len(result) == 1
+    assert calls == [{"threads": client.download_threads}]
+
+    calls.clear()
+
+    def timeout_aware_download(granules, local_path, threads=None, timeout=None, **kwargs):
+        calls.append({"threads": threads, "timeout": timeout, "kwargs": kwargs})
+        target = Path(local_path) / fname
+        _write_valid_hdf5(target)
+        return [str(target)]
+
+    monkeypatch.setattr(viirs_mod.earthaccess, "download", timeout_aware_download)
+    result = client._call_earthaccess_download([granule], local_path=str(tmp_path))
+    assert len(result) == 1
+    assert calls == [{"threads": client.download_threads, "timeout": 15.0, "kwargs": {}}]
 
 
 def test_vcd43nrt_skips_reprocessing_when_granule_complete(tmp_path, monkeypatch):
@@ -275,6 +311,47 @@ def test_corrupted_staged_raster_is_removed_and_detected(tmp_path, monkeypatch):
 
     assert proc_mod._is_valid_staged_raster(str(bad_tif), expected_shape=(2, 2)) is False
     assert not bad_tif.exists()
+
+
+def test_albedo_and_ndvi_quarantine_corrupt_cached_mosaic(tmp_path, monkeypatch):
+    class FakeVIIRS:
+        mission = "SNPP"
+        mission_priority = ("SNPP",)
+        fallback_mode = False
+        resampling = "nearest"
+
+    monkeypatch.setattr(proc_mod, "VNP09GA", lambda **kwargs: FakeVIIRS())
+    processor = proc_mod.VCD43NRT(
+        working_directory=str(tmp_path),
+        GEOS5FP_connection=object(),
+    )
+
+    bad_albedo = tmp_path / "albedo_cache.tif"
+    bad_ndvi = tmp_path / "ndvi_cache.tif"
+    bad_albedo.write_bytes(b"corrupt-albedo")
+    bad_ndvi.write_bytes(b"corrupt-ndvi")
+
+    monkeypatch.setattr(
+        proc_mod.Raster,
+        "open",
+        staticmethod(lambda *args, **kwargs: (_ for _ in ()).throw(OSError("bad raster"))),
+    )
+    monkeypatch.setattr(proc_mod, "find_modland_tiles", lambda geom: [])
+
+    fake_geom = SimpleNamespace(
+        boundary_latlon=SimpleNamespace(geometry=object()),
+        cell_size=500.0,
+    )
+
+    with pytest.raises(ValueError, match="no VIIRS tiles found"):
+        processor.albedo(date_UTC=date(2024, 10, 30), geometry=fake_geom, filename=str(bad_albedo))
+
+    with pytest.raises(ValueError, match="no VIIRS tiles found"):
+        processor.NDVI(date_UTC=date(2024, 10, 30), geometry=fake_geom, filename=str(bad_ndvi))
+
+    assert not bad_albedo.exists()
+    assert not bad_ndvi.exists()
+    assert any((tmp_path / ".quarantine").iterdir())
 
 
 def test_bidirectional_reflectance_handles_all_nan_inputs():
@@ -437,3 +514,121 @@ def test_brdf_parameters_batches_17_day_window_search_and_download(tmp_path, mon
     assert search_calls[0] == (target_date - timedelta(days=16), target_date, tile)
     assert len(download_calls) == 1
     assert len(download_calls[0]) == 17
+
+
+def test_brdf_parameters_overlapping_17_day_batches_deduplicate_downloads(tmp_path, monkeypatch):
+    day1 = date(2024, 10, 30)
+    day2 = date(2024, 10, 31)
+    tile = "h08v05"
+    shape = (2, 2)
+
+    downloaded_dates = []
+
+    class FakeGranuleObj:
+        def __init__(self, filename, products_directory=None):
+            self.filename = filename
+
+        def geometry(self, band):
+            return SimpleNamespace(shape=shape)
+
+        def band(self, band):
+            return np.full(shape, 0.2, dtype=np.float32)
+
+        def solar_zenith(self, band):
+            return np.full(shape, 30.0, dtype=np.float32)
+
+        def sensor_zenith(self, band):
+            return np.full(shape, 10.0, dtype=np.float32)
+
+        def solar_azimuth(self, band):
+            return np.full(shape, 120.0, dtype=np.float32)
+
+        def sensor_azimuth(self, band):
+            return np.full(shape, 60.0, dtype=np.float32)
+
+    class FakeVIIRS:
+        PRODUCT_SHORT_NAME = "VNP09GA"
+        GRANULE_CLASS = FakeGranuleObj
+        mission = "SNPP"
+        mission_priority = ("SNPP",)
+        fallback_mode = False
+
+        def __init__(self, **kwargs):
+            self.products_directory = str(tmp_path / "products")
+            self._granules = pd.DataFrame(columns=["date_UTC", "tile", "mission", "granule"])
+
+        def _search_with_fallback(self, start_date, end_date, geometry=None, tile=None):
+            span = (end_date - start_date).days + 1
+            return [
+                {"id": f"VNP09GA.A{(start_date + timedelta(days=i)):%Y%j}.{tile}.002.h5", "date_UTC": start_date + timedelta(days=i)}
+                for i in range(span)
+            ]
+
+        def add_granules(self, granules):
+            self._granules = pd.DataFrame(
+                [
+                    {"date_UTC": g["date_UTC"], "tile": tile, "mission": "SNPP", "granule": g}
+                    for g in granules
+                ]
+            )
+
+        def download_granules(self, granules):
+            out = []
+            for g in granules:
+                d = g["date_UTC"]
+                downloaded_dates.append(d)
+                out.append(str(tmp_path / f"VNP09GA.A{d:%Y%j}.{tile}.002.h5"))
+            return out
+
+    class FakeRaster(np.ndarray):
+        def __new__(cls, arr, geometry=None):
+            obj = np.asarray(arr, dtype=np.float32).view(cls)
+            obj.geometry = geometry
+            return obj
+
+        def __array_wrap__(self, out_arr, context=None, return_scalar=None):
+            if return_scalar:
+                return out_arr.item()
+            wrapped = np.asarray(out_arr).view(type(self))
+            wrapped.geometry = getattr(self, "geometry", None)
+            return wrapped
+
+        @staticmethod
+        def open(filename):
+            return SimpleNamespace(
+                shape=shape,
+                __array__=lambda self, dtype=None: np.full(shape, 30.0, dtype=np.float64),
+            )
+
+    monkeypatch.setattr(proc_mod, "VNP09GA", FakeVIIRS)
+    monkeypatch.setattr(
+        proc_mod,
+        "generate_modland_grid",
+        lambda h, v, cells: SimpleNamespace(shape=shape, lat=np.full(shape, 35.0, dtype=np.float64)),
+    )
+    monkeypatch.setattr(
+        proc_mod,
+        "_atomic_write_geotiff",
+        lambda img, path, use_cog=False: Path(path).parent.mkdir(parents=True, exist_ok=True) or Path(path).touch(),
+    )
+    monkeypatch.setattr(
+        proc_mod,
+        "_read_brdf_stack",
+        lambda directory, dates, variable, shp: np.full((4, len(dates)), 0.25, dtype=np.float64),
+    )
+    monkeypatch.setattr(proc_mod, "nrt_brdf_all", lambda *args, **kwargs: np.full((4, 9), 0.25, dtype=np.float64))
+    monkeypatch.setattr(proc_mod, "Raster", FakeRaster)
+    monkeypatch.setattr(
+        proc_mod.rasters,
+        "where",
+        lambda cond, a, b: FakeRaster(np.where(cond, a, b), geometry=getattr(b, "geometry", None)),
+    )
+
+    processor = proc_mod.VCD43NRT(working_directory=str(tmp_path), GEOS5FP_connection=object())
+    processor.BRDF_parameters(date_UTC=day1, tile=tile, band="M1")
+    first_batch_count = len(downloaded_dates)
+    processor.BRDF_parameters(date_UTC=day2, tile=tile, band="M1")
+
+    assert first_batch_count == 17
+    assert len(downloaded_dates) == 18
+    assert downloaded_dates[-1] == day2

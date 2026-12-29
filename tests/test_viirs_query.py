@@ -1,10 +1,12 @@
 from datetime import date, datetime, timezone
+import os
 import threading
 import time
 
 import pytest
 
 from VCD43NRT import VIIRS_query
+from VCD43NRT._v1_7_0_hardening import cmr_concurrency_slot
 from VCD43NRT.exceptions import CMRServerUnreachable
 
 
@@ -196,3 +198,50 @@ def test_query_concurrent_cache_deduplication(monkeypatch, tmp_path):
     assert len(results) == 4
     assert all(res == expected_granules for res in results)
     assert query.get_calls == 1
+
+
+def test_resolve_concurrency_quota_default_env_and_invalid(monkeypatch):
+    monkeypatch.delenv(VIIRS_query.CONCURRENCY_QUOTA_ENV, raising=False)
+    assert VIIRS_query._resolve_concurrency_quota(None) is None
+    assert VIIRS_query._resolve_concurrency_quota(4) == 4
+
+    monkeypatch.setenv(VIIRS_query.CONCURRENCY_QUOTA_ENV, "12")
+    assert VIIRS_query._resolve_concurrency_quota(None) == 12
+
+    monkeypatch.setenv(VIIRS_query.CONCURRENCY_QUOTA_ENV, "not-an-int")
+    assert VIIRS_query._resolve_concurrency_quota(None) is None
+
+
+def test_cmr_concurrency_slot_enforces_quota_and_recovers_stale_lease(tmp_path):
+    slots_dir = tmp_path / "slots"
+    active = 0
+    max_active = 0
+    state_lock = threading.Lock()
+
+    def worker():
+        nonlocal active, max_active
+        with cmr_concurrency_slot(slots_dir=slots_dir, quota=1, stale_seconds=60.0, poll_interval=0.01) as slot:
+            assert slot is not None
+            with state_lock:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.03)
+            with state_lock:
+                active -= 1
+
+    threads = [threading.Thread(target=worker) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert max_active == 1
+
+    stale_lease = slots_dir / "slot_0.lease"
+    stale_lease.write_text("99999:0\n", encoding="utf-8")
+    old_time = time.time() - 3600.0
+    os.utime(stale_lease, (old_time, old_time))
+
+    with cmr_concurrency_slot(slots_dir=slots_dir, quota=1, stale_seconds=60.0, poll_interval=0.01) as slot:
+        assert slot == stale_lease
+        assert stale_lease.exists()
