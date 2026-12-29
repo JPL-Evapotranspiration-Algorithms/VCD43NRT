@@ -275,6 +275,13 @@ Create regional mosaics from multiple tiles:
     export VCD43NRT_VJ109GA_CONCEPT_ID="<CMR_CONCEPT_ID>"
     export VCD43NRT_VJ209GA_CONCEPT_ID="<CMR_CONCEPT_ID>"
 
+#### Post-Suomi NPP Transition, Attribution, and Collection 2 Scope
+
+- **Post-Suomi NPP priority order:** `DEFAULT_MISSION_PRIORITY` is `("SNPP", "JPSS1", "JPSS2")` (`VNP09GA` -> `VJ109GA` -> `VJ209GA`). Once Suomi NPP (`VNP09GA.002`) ended on 2 November 2026, NOAA-20 (`VJ109GA`) is intended as the primary JPSS input with NOAA-21 (`VJ209GA`) as fallback/gap-fill. See Known Issues for the current `VCD43NRT.__init__()` client-selection caveat.
+- **Switch-date semantics:** Treat "acquisitions after 2 November 2026" as the `VNP09GA.002` cutoff summary; confirm exact first JPSS-backed production dates against downstream pipeline/PGE logs rather than assuming a single uniform switch timestamp across all granules.
+- **Per-granule mission attribution:** Output granule IDs and directories use `VCD43NRT_A<YYYYDDD>_<tile>` (with optional `_JPSS` or `_<MISSION>` suffix in fallback/non-SNPP modes) and do not embed per-observation satellite provenance inside the GeoTIFF layers themselves; track source mission provenance externally in pipeline/CMR metadata.
+- **Version 2 / Collection 2 scope:** Legacy Version 2 (`VNP43NRT` / Suomi NPP) workflows end with the 31 October 2026 acquisitions, with no planned JPSS reprocessing of Collection 2.
+
 ### Advanced Usage
 
 #### Accessing BRDF Parameters
@@ -350,6 +357,7 @@ Create regional mosaics from multiple tiles:
 ## Known Issues
 
 - **JPSS-2 default concept ID:** `VIIRS_MISSIONS["JPSS2"]` relies on `VCD43NRT_VJ209GA_CONCEPT_ID` rather than a built-in default concept ID.
+- **JPSS-2 / fallback client selection:** `VCD43NRT.__init__()` currently only branches to `VJ109GA` for `JPSS1`, so `mission="JPSS2"` or `fallback_mode=True` still binds `VNP09GA` as the underlying client (`#25`).
 - **Legacy paths in comparison helper:** `examples/compare_outputs.py` retains legacy local example paths from Julia-vs-Rust validation.
 
 ## Release History
