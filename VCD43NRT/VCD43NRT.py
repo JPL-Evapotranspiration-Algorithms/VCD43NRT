@@ -29,31 +29,32 @@ References:
 """
 
 import argparse
+import inspect
 import json
 import logging
 import os
 import shutil
 import sys
 import uuid
-from datetime import date, timedelta, datetime, timezone
-from glob import glob
-from os.path import abspath, expanduser, join, basename, splitext, exists, dirname
-from typing import Optional, Sequence, Union, List
 import warnings
-import dateutil
-import numpy as np
-from dateutil import parser
-from filelock import SoftFileLock
-from matplotlib.colors import Colormap
-from pytictoc import TicToc
+from datetime import date, datetime, timedelta, timezone
+from glob import glob
+from os.path import abspath, basename, dirname, exists, expanduser, join, splitext
+from pathlib import Path
+from typing import List, Optional, Sequence, Union
 
 import colored_logging as cl
-import sun_angles
-
+import dateutil
+import numpy as np
 import rasters
-from rasters import Raster, RasterGeometry, Point, Polygon
+import sun_angles
+from dateutil import parser
+from filelock import SoftFileLock
 from GEOS5FP import GEOS5FP, FailedGEOS5FPDownload
-from modland import find_modland_tiles, parsehv, generate_modland_grid
+from matplotlib.colors import Colormap
+from modland import find_modland_tiles, generate_modland_grid, parsehv
+from pytictoc import TicToc
+from rasters import Point, Polygon, Raster, RasterGeometry
 
 if __package__:
     try:
@@ -64,7 +65,9 @@ if __package__:
             "Build it in editable mode with 'make rust-build' (or 'maturin develop --manifest-path rust/Cargo.toml'), "
             "or install a prebuilt wheel matching your Python version and platform."
         ) from exc
+    from ._v1_7_0_hardening import open_validated_raster
     from .BRDF import bidirectional_reflectance
+    from .constants import DEFAULT_CLIENT_ID
     from .exceptions import (
         AuxiliaryDownloadFailed,
         BRDFRetrievalFailed,
@@ -73,16 +76,20 @@ if __package__:
         VCD43NRTError,
         VIIRSUnavailableError,
     )
-    from .VIIRSDownloader import VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI
-    from .VNP09GA import VNP09GA
-    from .VJ109GA import VJ109GA
-    from .VNP09GA_granule import VNP09GAGranule
+    from .VIIRS import VIIRS
     from .VIIRS_granule import ALBEDO_COLORMAP, NDVI_COLORMAP, _atomic_write_geotiff
-    from .VIIRS_missions import normalize_mission
+    from .VIIRS_missions import normalize_mission, normalize_mission_priority
+    from .VIIRSDownloader import VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI
+    from .VJ109GA import VJ109GA
+    from .VJ209GA import VJ209GA
+    from .VNP09GA import VNP09GA
+    from .VNP09GA_granule import VNP09GAGranule
     from .version import __version__ as version
 else:  # pragma: no cover - direct script execution fallback
     from _brdf_rust import nrt_brdf_all
+    from _v1_7_0_hardening import open_validated_raster
     from BRDF import bidirectional_reflectance
+    from constants import DEFAULT_CLIENT_ID
     from exceptions import (
         AuxiliaryDownloadFailed,
         BRDFRetrievalFailed,
@@ -91,12 +98,14 @@ else:  # pragma: no cover - direct script execution fallback
         VCD43NRTError,
         VIIRSUnavailableError,
     )
-    from VIIRSDownloader import VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI
-    from VNP09GA import VNP09GA
-    from VJ109GA import VJ109GA
-    from VNP09GA_granule import VNP09GAGranule
+    from VIIRS import VIIRS
     from VIIRS_granule import ALBEDO_COLORMAP, NDVI_COLORMAP, _atomic_write_geotiff
-    from VIIRS_missions import normalize_mission
+    from VIIRS_missions import normalize_mission, normalize_mission_priority
+    from VIIRSDownloader import VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI
+    from VJ109GA import VJ109GA
+    from VJ209GA import VJ209GA
+    from VNP09GA import VNP09GA
+    from VNP09GA_granule import VNP09GAGranule
     from version import __version__ as version
 
 # Default BRDF weighting: use weighted least squares regression for inversion
@@ -107,6 +116,18 @@ DEFAULT_WEIGHTED = True
 DEFAULT_SCALE = 1.87
 
 logger = logging.getLogger(__name__)
+
+
+def _init_geos5fp(connection: GEOS5FP, client_id: str) -> GEOS5FP:
+    if connection is None or not isinstance(connection, type):
+        return connection
+    params = inspect.signature(connection).parameters
+    if "client_id" in params:
+        return connection(client_id=client_id)
+    try:
+        return connection(client_id=client_id)
+    except TypeError:
+        return connection()
 
 
 def _calculate_sza(
@@ -324,6 +345,9 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
             mission: str = "SNPP",
             mission_priority: Optional[Sequence[str]] = None,
             fallback_mode: bool = False,
+            client_id: str = DEFAULT_CLIENT_ID,
+            download_threads: int = VIIRS.DEFAULT_DOWNLOAD_THREADS,
+            lock_timeout: float = VIIRS.DEFAULT_LOCK_TIMEOUT,
             VNP43NRT_directory: str = None,
             VNP43NRT_staging_directory: str = None):
         if VCD43NRT_directory is not None and VNP43NRT_directory is not None:
@@ -340,7 +364,7 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
             )
         if VNP43NRT_staging_directory is not None:
             warnings.warn(
-                "VNP43NRT_staging_directory is deprecated; use VCD43NRT_staging_directory.",
+                "VCD43NRT_staging_directory is deprecated; use VCD43NRT_staging_directory.",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -354,13 +378,27 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
         if VCD43NRT_staging_directory is None:
             VCD43NRT_staging_directory = join(working_directory, "VCD43NRT_staging")
 
-        product_class = VJ109GA if normalize_mission(mission) == "JPSS1" else VNP09GA
+        normalized_mission = normalize_mission(mission)
+        normalized_priority = normalize_mission_priority(
+            mission_priority=mission_priority,
+            mission=normalized_mission,
+            fallback_mode=bool(fallback_mode),
+        )
+        primary_mission = normalized_priority[0] if fallback_mode else normalized_mission
+        client_map = {
+            "SNPP": VNP09GA,
+            "JPSS1": VJ109GA,
+            "JPSS2": VJ209GA,
+        }
+        product_class = client_map[primary_mission]
 
         if VNP09GA_directory is None:
-            VNP09GA_directory = join(
-                working_directory,
-                VJ109GA.DEFAULT_PRODUCTS_DIRECTORY if product_class is VJ109GA else self.DEFAULT_VNP09GA_DIRECTORY,
+            default_products_dir = getattr(
+                product_class,
+                "DEFAULT_PRODUCTS_DIRECTORY",
+                self.DEFAULT_VNP09GA_DIRECTORY,
             )
+            VNP09GA_directory = join(working_directory, default_products_dir)
 
         VNP09GA_directory = abspath(expanduser(VNP09GA_directory))
 
@@ -372,6 +410,7 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
         VCD43NRT_directory = abspath(expanduser(VCD43NRT_directory))
         VCD43NRT_staging_directory = abspath(expanduser(VCD43NRT_staging_directory))
 
+        self.client_id = client_id
         self.vnp09ga = product_class(
             working_directory=working_directory,
             download_directory=download_directory,
@@ -380,12 +419,21 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
             mission=mission,
             mission_priority=mission_priority,
             fallback_mode=fallback_mode,
+            client_id=self.client_id,
+            download_threads=download_threads,
+            lock_timeout=lock_timeout,
         )
 
         if GEOS5FP_connection is None:
-            GEOS5FP_connection = GEOS5FP(
-                download_directory=GEOS5FP_download,
-            )
+            geos5fp_kwargs = {"download_directory": GEOS5FP_download}
+            if "client_id" in inspect.signature(GEOS5FP).parameters:
+                geos5fp_kwargs["client_id"] = self.client_id
+            try:
+                GEOS5FP_connection = GEOS5FP(**geos5fp_kwargs)
+            except TypeError:
+                GEOS5FP_connection = GEOS5FP(download_directory=GEOS5FP_download)
+        else:
+            GEOS5FP_connection = _init_geos5fp(GEOS5FP_connection, self.client_id)
 
         self.VNP09GA_directory = VNP09GA_directory
         self.VCD43NRT_directory = VCD43NRT_directory
@@ -461,63 +509,135 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
             raise ValueError(f"invalid band: {band}")
 
         grid = generate_modland_grid(h, v, tile_width_cells)
+        shape = grid.shape
+        window_dates = [start_date + timedelta(days=i) for i in range((end_date - start_date).days + 1)]
 
-        granule = self.VNP09GA(date_UTC, tile)
-        geometry = granule.geometry(band)
-        shape = geometry.shape
+        # Batch the 17-day CMR search and register granules before staging/downloading.
+        search_with_fallback = getattr(self.vnp09ga, "_search_with_fallback", None)
+        add_granules = getattr(self.vnp09ga, "add_granules", None)
+        if callable(search_with_fallback):
+            window_granules = search_with_fallback(
+                start_date=start_date,
+                end_date=end_date,
+                tile=tile,
+            )
+            if callable(add_granules):
+                add_granules(window_granules)
+
+        granules_table = getattr(self.vnp09ga, "_granules", None)
+        granule_by_date = {}
+        if granules_table is not None and hasattr(granules_table, "iterrows"):
+            for _, row in granules_table.iterrows():
+                if row.get("tile") == tile and row.get("date_UTC") in window_dates:
+                    granule_by_date[row["date_UTC"]] = row["granule"]
+
+        # Download missing/invalid staged dates in one consolidated batch.
+        missing_dates = []
+        granules_to_download = []
+        seen_granule_ids = set()
+        for processing_date in window_dates:
+            staged_files = [
+                self.generate_staging_filename(tile, processing_date, band),
+                self.generate_staging_filename(tile, processing_date, f"{band_type}_solar_zenith"),
+                self.generate_staging_filename(tile, processing_date, f"{band_type}_sensor_zenith"),
+                self.generate_staging_filename(tile, processing_date, f"{band_type}_relative_azimuth"),
+            ]
+            if all(_is_valid_staged_raster(path, expected_shape=shape) for path in staged_files):
+                continue
+
+            missing_dates.append(processing_date)
+            record = granule_by_date.get(processing_date)
+            if record is not None:
+                marker = id(record)
+                if marker not in seen_granule_ids:
+                    seen_granule_ids.add(marker)
+                    granules_to_download.append(record)
+
+        downloaded_paths = {}
+        download_granules = getattr(self.vnp09ga, "download_granules", None)
+        if granules_to_download and callable(download_granules):
+            for path in download_granules(granules_to_download):
+                filename = basename(str(path))
+                parts = filename.split(".")
+                if len(parts) > 1 and parts[1].startswith("A") and len(parts[1]) == 8:
+                    try:
+                        doy_date = datetime.strptime(parts[1][1:], "%Y%j").date()
+                        downloaded_paths[doy_date] = str(path)
+                    except ValueError:
+                        pass
+
+        granule_class = getattr(self.vnp09ga, "GRANULE_CLASS", None)
+        products_directory = getattr(self.vnp09ga, "products_directory", None)
+        geometry = grid
         observation_dates = []
 
-        for processing_date in [start_date + timedelta(days=i) for i in range((end_date - start_date).days + 1)]:
+        for processing_date in window_dates:
             logger.info(f"retrieving {self.vnp09ga.PRODUCT_SHORT_NAME} for VCD43NRT at {cl.place(tile)} on {cl.time(date_UTC)}")
 
+            reflectance_filename = self.generate_staging_filename(tile, processing_date, band)
+            solar_zenith_filename = self.generate_staging_filename(tile, processing_date, f"{band_type}_solar_zenith")
+            sensor_zenith_filename = self.generate_staging_filename(tile, processing_date, f"{band_type}_sensor_zenith")
+            relative_azimuth_filename = self.generate_staging_filename(tile, processing_date, f"{band_type}_relative_azimuth")
+
+            needs_reflectance = not _is_valid_staged_raster(reflectance_filename, expected_shape=shape)
+            needs_solar_zenith = not _is_valid_staged_raster(solar_zenith_filename, expected_shape=shape)
+            needs_sensor_zenith = not _is_valid_staged_raster(sensor_zenith_filename, expected_shape=shape)
+            needs_relative_azimuth = not _is_valid_staged_raster(relative_azimuth_filename, expected_shape=shape)
+
+            if not (needs_reflectance or needs_solar_zenith or needs_sensor_zenith or needs_relative_azimuth):
+                observation_dates.append(processing_date)
+                continue
+
             try:
-                granule = self.VNP09GA(processing_date, tile)
-
-                # Stage reflectance data
-                reflectance_filename = self.generate_staging_filename(tile, processing_date, band)
-
-                if _is_valid_staged_raster(reflectance_filename, expected_shape=shape):
-                    logger.info(f"previously generated {band} reflectance on {processing_date}: {reflectance_filename}")
+                if processing_date in downloaded_paths and callable(granule_class):
+                    granule = granule_class(
+                        filename=downloaded_paths[processing_date],
+                        products_directory=products_directory,
+                    )
                 else:
+                    granule = self.VNP09GA(processing_date, tile)
+
+                if processing_date == date_UTC:
+                    geometry = granule.geometry(band)
+
+                if needs_reflectance:
                     logger.info(f"generating {band} reflectance on {processing_date}")
                     reflectance_raster = granule.band(band)
                     logger.info(f"writing {band} reflectance on {processing_date}: {reflectance_filename}")
                     _atomic_write_geotiff(reflectance_raster, reflectance_filename)
-
-                # Stage solar zenith angle data
-                solar_zenith_filename = self.generate_staging_filename(tile, processing_date, f"{band_type}_solar_zenith")
-
-                if _is_valid_staged_raster(solar_zenith_filename, expected_shape=shape):
-                    logger.info(f"previously generated solar zenith on {processing_date}: {solar_zenith_filename}")
                 else:
+                    logger.info(f"previously generated {band} reflectance on {processing_date}: {reflectance_filename}")
+
+                if needs_solar_zenith:
                     logger.info(f"generating solar zenith on {processing_date}")
                     solar_zenith_raster = granule.solar_zenith(band)
                     logger.info(f"writing solar zenith on {processing_date}: {solar_zenith_filename}")
                     _atomic_write_geotiff(solar_zenith_raster, solar_zenith_filename)
-
-                # Stage sensor (view) zenith angle data
-                sensor_zenith_filename = self.generate_staging_filename(tile, processing_date, f"{band_type}_sensor_zenith")
-
-                if _is_valid_staged_raster(sensor_zenith_filename, expected_shape=shape):
-                    logger.info(f"previously generated sensor zenith on {processing_date}: {sensor_zenith_filename}")
                 else:
+                    logger.info(f"previously generated solar zenith on {processing_date}: {solar_zenith_filename}")
+
+                if needs_sensor_zenith:
                     logger.info(f"generating sensor zenith on {processing_date}")
                     sensor_zenith_raster = granule.sensor_zenith(band)
                     logger.info(f"writing sensor zenith on {processing_date}: {sensor_zenith_filename}")
                     _atomic_write_geotiff(sensor_zenith_raster, sensor_zenith_filename)
-
-                # Stage relative azimuth angle (difference between solar and view azimuth)
-                relative_azimuth_filename = self.generate_staging_filename(tile, processing_date, f"{band_type}_relative_azimuth")
-
-                if _is_valid_staged_raster(relative_azimuth_filename, expected_shape=shape):
-                    logger.info(f"previously generated relative azimuth on {processing_date}: {relative_azimuth_filename}")
                 else:
+                    logger.info(f"previously generated sensor zenith on {processing_date}: {sensor_zenith_filename}")
+
+                if needs_relative_azimuth:
                     logger.info(f"generating relative azimuth on {processing_date}")
                     solar_azimuth = granule.solar_azimuth(band)
                     sensor_azimuth = granule.sensor_azimuth(band)
-                    relative_azimuth_raster = Raster(np.abs(solar_azimuth - sensor_azimuth), geometry=sensor_azimuth.geometry)
+                    az_geometry = (
+                        getattr(sensor_azimuth, "geometry", None)
+                        or getattr(solar_azimuth, "geometry", None)
+                        or geometry
+                    )
+                    relative_azimuth_raster = Raster(np.abs(solar_azimuth - sensor_azimuth), geometry=az_geometry)
                     logger.info(f"writing relative azimuth on {processing_date}: {relative_azimuth_filename}")
                     _atomic_write_geotiff(relative_azimuth_raster, relative_azimuth_filename)
+                else:
+                    logger.info(f"previously generated relative azimuth on {processing_date}: {relative_azimuth_filename}")
 
             except VIIRSUnavailableError as e:
                 if (datetime.now(timezone.utc).date() - processing_date).days > 4:
@@ -817,7 +937,12 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
             date_UTC = parser.parse(date_UTC).date()
 
         if filename is not None and exists(filename):
-            return Raster.open(filename, cmap=ALBEDO_COLORMAP)
+            cached = open_validated_raster(
+                Path(filename),
+                open_fn=lambda p: Raster.open(str(p), cmap=ALBEDO_COLORMAP),
+            )
+            if cached is not None:
+                return cached
 
         tiles = sorted(find_modland_tiles(geometry.boundary_latlon.geometry))
 
@@ -863,7 +988,12 @@ class VCD43NRT(VIIRSDownloaderAlbedo, VIIRSDownloaderNDVI):
             date_UTC = parser.parse(date_UTC).date()
 
         if filename is not None and exists(filename):
-            return Raster.open(filename, cmap=NDVI_COLORMAP)
+            cached = open_validated_raster(
+                Path(filename),
+                open_fn=lambda p: Raster.open(str(p), cmap=NDVI_COLORMAP),
+            )
+            if cached is not None:
+                return cached
 
         if resampling is None:
             resampling = self.vnp09ga.resampling
