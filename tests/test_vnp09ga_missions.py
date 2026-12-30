@@ -98,12 +98,23 @@ def test_invalid_filenames_are_rejected(filename):
             parse(filename)
 
 
-def test_concept_id_uses_environment_override(monkeypatch):
-    config = VIIRS_MISSIONS["SNPP"]
+@pytest.mark.parametrize(
+    ("mission", "expected_default"),
+    [
+        ("SNPP", "C2631841556-LPCLOUD"),
+        ("JPSS1", "C2631841524-LPCLOUD"),
+        ("JPSS2", "C2817354878-LPCLOUD"),
+    ],
+)
+def test_concept_id_uses_environment_override(monkeypatch, mission, expected_default):
+    config = VIIRS_MISSIONS[mission]
     monkeypatch.delenv(config.concept_id_env, raising=False)
-    assert config.concept_id == config.default_concept_id
+    assert config.default_concept_id == expected_default
+    assert config.concept_id == expected_default
     monkeypatch.setenv(config.concept_id_env, "custom-concept")
     assert config.concept_id == "custom-concept"
+    monkeypatch.setenv(config.concept_id_env, "   ")
+    assert config.concept_id == expected_default
 
 
 def test_vcd43nrt_selects_jpss2_and_fallback_client(tmp_path, monkeypatch):

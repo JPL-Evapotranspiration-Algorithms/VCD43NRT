@@ -272,6 +272,8 @@ Create regional mosaics from multiple tiles:
 
 #### Environment Variable Configuration
 
+Optional CMR concept-ID overrides (take precedence over built-in LPCLOUD v002 defaults: `C2631841556-LPCLOUD` for `VNP09GA`, `C2631841524-LPCLOUD` for `VJ109GA`, and `C2817354878-LPCLOUD` for `VJ209GA`):
+
     export VCD43NRT_VJ109GA_CONCEPT_ID="<CMR_CONCEPT_ID>"
     export VCD43NRT_VJ209GA_CONCEPT_ID="<CMR_CONCEPT_ID>"
 
@@ -356,7 +358,6 @@ Create regional mosaics from multiple tiles:
 
 ## Known Issues
 
-- **JPSS-2 default concept ID:** `VIIRS_MISSIONS["JPSS2"]` relies on `VCD43NRT_VJ209GA_CONCEPT_ID` rather than a built-in default concept ID.
 - **Legacy paths in comparison helper:** `examples/compare_outputs.py` retains legacy local example paths from Julia-vs-Rust validation.
 
 ## Release History

@@ -51,7 +51,7 @@ def granule(timestamp, name):
     ("mission", "env", "override", "expected"),
     [
         ("SNPP", "VCD43NRT_VNP09GA_CONCEPT_ID", "test-id", ("concept_id", ("test-id",))),
-        ("JPSS2", "VCD43NRT_VJ209GA_CONCEPT_ID", None, ("short_name", ("VJ209GA",))),
+        ("JPSS2", "VCD43NRT_VJ209GA_CONCEPT_ID", None, ("concept_id", ("C2817354878-LPCLOUD",))),
     ],
 )
 def test_query_filters_and_sorts_granules(monkeypatch, tmp_path, mission, env, override, expected):

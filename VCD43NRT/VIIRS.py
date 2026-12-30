@@ -3,6 +3,7 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 from datetime import date
 from os.path import abspath, expanduser, join
 from pathlib import Path
@@ -43,6 +44,14 @@ except ImportError:  # pragma: no cover - legacy direct-import fallback
 
 
 logger = logging.getLogger(__name__)
+
+_IN_FLIGHT_LOCKS_GUARD = threading.Lock()
+_IN_FLIGHT_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _in_flight_lock(key: str) -> threading.Lock:
+    with _IN_FLIGHT_LOCKS_GUARD:
+        return _IN_FLIGHT_LOCKS.setdefault(key, threading.Lock())
 
 
 def _validate_hdf5_file(filepath: Path) -> None:
@@ -333,48 +342,81 @@ class VIIRS:
                 download_exception = None
                 downloaded_granules = []
 
+                target_keys = sorted(
+                    {str(targets_by_filename[self._granule_filename(g)]) for g in granules_to_download}
+                )
+                acquired_locks = [_in_flight_lock(k) for k in target_keys]
+                for lk in acquired_locks:
+                    lk.acquire()
+
                 try:
-                    file_paths = self._call_earthaccess_download(
-                        granules_to_download,
-                        local_path=temporary_download_directory,
-                    )
-                except Exception as exc:
-                    download_exception = exc
-                    file_paths = []
-
-                if download_exception is None:
-                    for granule, download_file_path in zip(granules_to_download, file_paths):
-                        if isinstance(download_file_path, Exception):
-                            if download_exception is None:
-                                download_exception = download_file_path
-                            continue
-
-                        staged_path = Path(download_file_path)
-                        try:
-                            _validate_hdf5_file(staged_path)
-                        except Exception as validation_error:
-                            self._quarantine_corrupt_file(staged_path)
-                            if download_exception is None:
-                                download_exception = validation_error
-                            continue
-
+                    still_needed = []
+                    for granule in granules_to_download:
                         fname = self._granule_filename(granule)
                         output_path = targets_by_filename[fname]
-                        try:
-                            promoted = validate_and_promote_granule(
-                                staged_path=staged_path,
-                                target_path=output_path,
-                                lock_timeout=self.lock_timeout,
-                            )
-                            _validate_hdf5_file(promoted)
-                        except Exception as promote_error:
-                            self._quarantine_corrupt_file(output_path if output_path.exists() else staged_path)
-                            if download_exception is None:
-                                download_exception = promote_error
-                            continue
+                        lock_path = Path(f"{output_path}.lock")
+                        lock_path.parent.mkdir(parents=True, exist_ok=True)
+                        with SoftFileLock(str(lock_path), timeout=self.lock_timeout):
+                            if output_path.exists():
+                                try:
+                                    _validate_hdf5_file(output_path)
+                                    promoted_paths[fname] = str(output_path)
+                                    continue
+                                except Exception:
+                                    self._quarantine_corrupt_file(output_path)
+                        still_needed.append(granule)
 
-                        promoted_paths[fname] = str(promoted)
-                        downloaded_granules.append(granule)
+                    if not still_needed:
+                        granules_to_download = []
+                        break
+
+                    granules_to_download = still_needed
+
+                    try:
+                        file_paths = self._call_earthaccess_download(
+                            granules_to_download,
+                            local_path=temporary_download_directory,
+                        )
+                    except Exception as exc:
+                        download_exception = exc
+                        file_paths = []
+
+                    if download_exception is None:
+                        for granule, download_file_path in zip(granules_to_download, file_paths):
+                            if isinstance(download_file_path, Exception):
+                                if download_exception is None:
+                                    download_exception = download_file_path
+                                continue
+
+                            staged_path = Path(download_file_path)
+                            try:
+                                _validate_hdf5_file(staged_path)
+                            except Exception as validation_error:
+                                self._quarantine_corrupt_file(staged_path)
+                                if download_exception is None:
+                                    download_exception = validation_error
+                                continue
+
+                            fname = self._granule_filename(granule)
+                            output_path = targets_by_filename[fname]
+                            try:
+                                promoted = validate_and_promote_granule(
+                                    staged_path=staged_path,
+                                    target_path=output_path,
+                                    lock_timeout=self.lock_timeout,
+                                )
+                                _validate_hdf5_file(promoted)
+                            except Exception as promote_error:
+                                self._quarantine_corrupt_file(output_path if output_path.exists() else staged_path)
+                                if download_exception is None:
+                                    download_exception = promote_error
+                                continue
+
+                            promoted_paths[fname] = str(promoted)
+                            downloaded_granules.append(granule)
+                finally:
+                    for lk in reversed(acquired_locks):
+                        lk.release()
 
                 if download_exception is not None:
                     last_download_exception = download_exception
